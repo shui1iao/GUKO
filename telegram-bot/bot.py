@@ -39,7 +39,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.6').strip() or '0.7.6'
+GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.7').strip() or '0.7.7'
 DATA_DIR = Path(os.environ.get('DATA_DIR', '/data'))
 SERVERS_JSON = Path(os.environ.get('GUKO_INV') or os.environ.get('VPSPILOT_INV') or DATA_DIR / 'servers.json')
 KULIN_BASE_URL = os.environ.get('KULIN_BASE_URL') or os.environ.get('KOMARI_BASE_URL') or ''
@@ -785,7 +785,7 @@ def tool_source_html(item):
 
 
 def stream_source_offer(job):
-    return tool_source_html(job) + '\nGUKO对应源：https://github.com/shui1iao/GUKO/releases/download/v0.7.3/guko-v0.7.3-source.zip'
+    return tool_source_html(job) + f'\nGUKO对应源：https://github.com/shui1iao/GUKO/releases/download/v{GUKO_VERSION}/guko-v{GUKO_VERSION}-source.zip'
 
 
 def source_repo(kind):
@@ -2577,22 +2577,99 @@ async def generate_bgp_png(ip, relay_server=None):
 
 async def generate_ippure_png(ip):
     await ensure_ippure_tool()
-    outdir = IPPURE_TMP_ROOT / f'ippure-{int(time.time())}-{os.getpid()}'
-    outdir.mkdir(parents=True, exist_ok=True)
-    code, out = await run_subprocess(['node', str(IPPURE_DOWNLOAD), '--ip', ip, '--outdir', str(outdir)], timeout=120)
-    if code != 0:
-        raise RuntimeError(trim_log(out, 1000) or f'IPPure 生成失败：{code}')
-    candidates = [Path(line.strip()) for line in (out or '').splitlines() if line.strip().endswith('.png')]
-    png = candidates[-1] if candidates else None
-    if not png or not png.exists() or png.stat().st_size <= 0:
-        raise RuntimeError('IPPure 图片生成后未找到文件')
-    return png
+    IPPURE_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    outdir = Path(tempfile.mkdtemp(prefix='ippure-', dir=str(IPPURE_TMP_ROOT)))
+    complete = False
+    try:
+        code, out = await run_subprocess(['node', str(IPPURE_DOWNLOAD), '--ip', ip, '--outdir', str(outdir)], timeout=120)
+        if code != 0:
+            raise RuntimeError(trim_log(out, 1000) or f'IPPure 生成失败：{code}')
+        candidates = [Path(line.strip()) for line in (out or '').splitlines() if line.strip().endswith('.png')]
+        png = candidates[-1] if candidates else None
+        if not png or not png.exists() or png.stat().st_size <= 0:
+            raise RuntimeError('IPPure 图片生成后未找到文件')
+        complete = True
+        return png
+    finally:
+        if not complete:
+            shutil.rmtree(outdir, True)
+
+
+TELEGRAM_PHOTO_MAX_DIM_SUM = 10000
+TELEGRAM_PHOTO_SAFE_DIM_SUM = 9600
+TELEGRAM_PHOTO_MAX_RATIO = 20.0
+TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+
+
+def _prepare_telegram_photo_sync(path: Path):
+    """Return (send_path, temp_path, use_document) satisfying Telegram sendPhoto limits."""
+    size = path.stat().st_size
+    try:
+        with Image.open(path) as im:
+            w, h = im.size
+            if w <= 0 or h <= 0:
+                return path, None, False
+            ratio = max(w, h) / max(1, min(w, h))
+            if ratio > TELEGRAM_PHOTO_MAX_RATIO:
+                return path, None, True
+            if (w + h) <= TELEGRAM_PHOTO_MAX_DIM_SUM and size <= TELEGRAM_PHOTO_MAX_BYTES:
+                return path, None, False
+            scale = min(1.0, TELEGRAM_PHOTO_SAFE_DIM_SUM / float(w + h))
+            work = im
+            if scale < 1.0:
+                new_w = max(1, int(w * scale))
+                new_h = max(1, int(h * scale))
+                resample = getattr(Image, 'Resampling', Image).LANCZOS
+                work = im.resize((new_w, new_h), resample)
+            fd, tmp_name = tempfile.mkstemp(prefix='guko-tg-photo-', suffix='.png')
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                work.save(tmp_path, format='PNG', optimize=True)
+                if tmp_path.stat().st_size <= TELEGRAM_PHOTO_MAX_BYTES:
+                    return tmp_path, tmp_path, False
+                jpg_path = tmp_path.with_suffix('.jpg')
+                try:
+                    work.convert('RGB').save(jpg_path, format='JPEG', quality=92, optimize=True)
+                    tmp_path.unlink(missing_ok=True)
+                    if jpg_path.stat().st_size <= TELEGRAM_PHOTO_MAX_BYTES:
+                        return jpg_path, jpg_path, False
+                    jpg_path.unlink(missing_ok=True)
+                    return path, None, True
+                except Exception:
+                    jpg_path.unlink(missing_ok=True)
+                    raise
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+    except Exception:
+        return path, None, False
+
+
+async def send_telegram_photo(bot, chat_id, path, **kwargs):
+    src = Path(path)
+    send_path, temp_path, use_document = await asyncio.to_thread(_prepare_telegram_photo_sync, src)
+    try:
+        if use_document and hasattr(bot, 'send_document'):
+            with src.open('rb') as doc:
+                return await bot.send_document(chat_id, document=doc, filename=src.name, **kwargs)
+        try:
+            with send_path.open('rb') as f:
+                return await bot.send_photo(chat_id, photo=f, **kwargs)
+        except Exception as exc:
+            err = str(exc).lower()
+            if hasattr(bot, 'send_document') and ('photo_invalid_dimensions' in err or 'image_process_failed' in err):
+                with src.open('rb') as doc:
+                    return await bot.send_document(chat_id, document=doc, filename=src.name, **kwargs)
+            raise
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 async def send_png_and_cleanup(bot, chat_id, png, cleanup_dir=None):
     try:
-        with Path(png).open('rb') as f:
-            await bot.send_photo(chat_id, photo=f)
+        await send_telegram_photo(bot, chat_id, png)
     finally:
         if cleanup_dir:
             await asyncio.to_thread(shutil.rmtree, str(cleanup_dir), True)
@@ -2618,16 +2695,20 @@ async def run_bgp_task(bot, chat_id, s, jid, allow_relay=True):
 
 async def run_ippure_task(bot, chat_id, s, jid):
     key = (server_id(s), 'ippure')
+    cleanup_dir = None
     try:
         ip = s.get('host')
         png = await generate_ippure_png(ip)
+        cleanup_dir = Path(png).parent
         saved = persist_result_file(s, 'ippure', png, '.png')
         JOBS[jid].update({'status': 'done', 'log': str(png), 'media_path': saved})
-        await send_png_and_cleanup(bot, chat_id, png, Path(png).parent)
+        await send_png_and_cleanup(bot, chat_id, png, cleanup_dir)
     except Exception as e:
         JOBS[jid].update({'status': 'failed', 'log': repr(e)})
         await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} IPPure 图失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
     finally:
+        if cleanup_dir:
+            shutil.rmtree(cleanup_dir, True)
         finish_job(jid, key)
 
 
@@ -2917,8 +2998,7 @@ async def send_ansi_report_images(bot, chat_id, report_links, prefix, raw_logs):
             raise RuntimeError(f'{label} 缺少原始 ANSI 日志')
         png = out_dir / f'{prefix}-{kind}-{time.time_ns()}.png'
         await render_ansi_png(raw, png, kind=kind)
-        with png.open('rb') as f:
-            await bot.send_photo(chat_id, photo=f)
+        await send_telegram_photo(bot, chat_id, png)
         sent.append((label, url, png))
     return sent
 
@@ -2932,8 +3012,7 @@ async def send_report_images(bot, chat_id, report_links, prefix):
     for label, url in report_links:
         png = out_dir / f"{prefix}-{label}-{int(time.time())}.png"
         await render_checkplace_png(url, png)
-        with png.open('rb') as f:
-            await bot.send_photo(chat_id, photo=f)
+        await send_telegram_photo(bot, chat_id, png)
         sent.append((label, url, png))
     return sent
 
@@ -3381,8 +3460,7 @@ async def run_tcpquality_task(bot, chat_id, s, jid, mode='v4'):
                     saved = persist_result_file(s, 'tcpq', png, f'-{section}.png', clear=False)
                     if saved:
                         media_paths.append(saved)
-                    with png.open('rb') as photo:
-                        await bot.send_photo(chat_id, photo=photo)
+                    await send_telegram_photo(bot, chat_id, png)
                 except Exception as image_error:
                     image_errors.append(f'{section}: {trim_log(str(image_error), 300)}')
 
@@ -3457,8 +3535,7 @@ async def run_ip_quality_task(bot, chat_id, s, jid, ip_mode='4'):
                         errors.append(f'第 {index} 份转 PNG 失败：{e}')
                         continue
                     try:
-                        with png.open('rb') as photo:
-                            await bot.send_photo(chat_id, photo=photo)
+                        await send_telegram_photo(bot, chat_id, png)
                     except Exception as e:
                         errors.append(f'第 {index} 份图片发送失败：{e}')
             state = '✅' if completed else '⚠️'
@@ -3468,7 +3545,7 @@ async def run_ip_quality_task(bot, chat_id, s, jid, ip_mode='4'):
                                  for index, (url, _raw) in enumerate(reports, 1))
             if ip_mode == '46' and len(reports) == 1 and not (ipv6_status is not None and not ipv6_status[0]):
                 message += '\n\n双栈模式仅收到一份报告，另一协议可能不可用或未生成。'
-            message += f"\n\n{script_command_html('ipq', ip_mode=ip_mode)}"
+            message += f"\n\n{script_command_html('ipq', ip_mode=ip_mode, source=JOBS[jid].get('tool_source'))}"
             if errors:
                 message += '\n\n' + safe(trim_log('；'.join(errors), 800))
                 JOBS[jid]['render_error'] = '；'.join(errors)
@@ -3772,8 +3849,7 @@ async def run_gb5_task(bot, chat_id, s, jid):
             try:
                 img = gb5_result_image(s, scores, RESULTS_DIR / str(server_id(s)) / 'gb5' / 'latest.jpg')
                 JOBS[jid].update({'media_path': str(img)})
-                with img.open('rb') as f:
-                    await bot.send_photo(chat_id, photo=f)
+                await send_telegram_photo(bot, chat_id, img)
             except Exception:
                 JOBS[jid]['render_error'] = '可选评分图未交付；原报告URL/输出保留'
                 await send_original_output(bot, chat_id, out, job=JOBS[jid])
@@ -4039,8 +4115,7 @@ async def run_nexttrace_task(bot, chat_id, s, jid, target='1.1.1.1'):
         if img:
             saved = persist_result_file(s, 'nexttrace', img, '.jpg')
             JOBS[jid].update({'media_path': saved})
-            with img.open('rb') as f:
-                await bot.send_photo(chat_id, photo=f)
+            await send_telegram_photo(bot, chat_id, img)
             await bot.send_message(chat_id, script_command_text('nexttrace', target=target, source=JOBS[jid].get('tool_source')))
             if code != 0:
                 await bot.send_message(chat_id, '提示：NextTrace 退出码不为 0，图片是已抓到的部分结果。')
@@ -4113,15 +4188,16 @@ async def run_stream_task(bot, chat_id, s, jid):
                 except Exception as exc:
                     job['artifact_error'] = repr(exc)
                 try:
-                    with image.open('rb') as photo:
-                        if COMPACT_PHOTO_ONLY:
-                            await bot.send_photo(chat_id, photo=photo)
-                        else:
-                            await bot.send_photo(chat_id, photo=photo,
-                                caption=f'🎬 <b>{safe(s.get("name"))} 流媒体完整报告</b>\n'
-                                        f'{safe(label)}；内容/布局/地区与结论均为本次CLI原报告。\n'
-                                        + stream_source_offer(job),
-                                parse_mode=ParseMode.HTML)
+                    if COMPACT_PHOTO_ONLY:
+                        await send_telegram_photo(bot, chat_id, image)
+                    else:
+                        await send_telegram_photo(
+                            bot, chat_id, image,
+                            caption=f'🎬 <b>{safe(s.get("name"))} 流媒体完整报告</b>\n'
+                                    f'{safe(label)}；内容/布局/地区与结论均为本次CLI原报告。\n'
+                                    + stream_source_offer(job),
+                            parse_mode=ParseMode.HTML,
+                        )
                     delivered = True
                 except Exception as exc:
                     job['delivery_error'] = repr(exc)
@@ -4263,7 +4339,7 @@ async def run_nq_task(bot, chat_id, s, jid, mask=NQ_ALL_MASK, ip_mode='4'):
                 msg += f"\n\n转 PNG 失败：<code>{safe(image_error)}</code>"
         if not nq and not report_links:
             msg += f"\n\n未解析到既有展示链接，完整原输出已转发；摘要：\n<pre>{safe(trim_log(out))}</pre>"
-        msg += f"\n\n{script_command_html('nq', selected=selected_text, ip_mode=ip_text)}"
+        msg += f"\n\n{script_command_html('nq', selected=selected_text, ip_mode=ip_text, source=JOBS[jid].get('tool_source'))}"
         await bot.send_message(chat_id, msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     except Exception as e:
         if JOBS[jid].get('status') == 'done':
@@ -4312,8 +4388,7 @@ async def send_history_result(bot, chat_id, s, kind):
         errors = []
         for media in media_paths:
             try:
-                with media.open('rb') as photo:
-                    await bot.send_photo(chat_id, photo=photo)
+                await send_telegram_photo(bot, chat_id, media)
             except Exception as e:
                 errors.append(str(e))
         text = history_detail_text(s, kind)
@@ -4366,8 +4441,7 @@ async def send_history_result(bot, chat_id, s, kind):
         photo_errors = []
         for media in media_paths:
             try:
-                with media.open('rb') as photo:
-                    await bot.send_photo(chat_id, photo=photo)
+                await send_telegram_photo(bot, chat_id, media)
             except Exception as photo_error:
                 photo_errors.append(trim_log(str(photo_error), 200))
         msg = f"✅ {safe(s.get('name'))} TCPQuality 完成：{safe(selected)}\n\n{safe(report)}"
@@ -4387,8 +4461,7 @@ async def send_history_result(bot, chat_id, s, kind):
         is_full_nq = selected == nq_selected_text(NQ_ALL_MASK)
         if not is_full_nq:
             for media in media_paths:
-                with media.open('rb') as f:
-                    await bot.send_photo(chat_id, photo=f)
+                await send_telegram_photo(bot, chat_id, media)
         msg = f"✅ {safe(s.get('name'))} NodeQuality 完成：{safe(selected)}；{safe(ip_mode)}"
         if nq:
             msg += f"\n\nNodeQuality:\n{safe(nq)}"
@@ -4401,8 +4474,7 @@ async def send_history_result(bot, chat_id, s, kind):
         return True
     if media_paths:
         for media in media_paths:
-            with media.open('rb') as f:
-                await bot.send_photo(chat_id, photo=f)
+            await send_telegram_photo(bot, chat_id, media)
         return True
     await bot.send_message(chat_id, history_detail_text(s, kind), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     return True

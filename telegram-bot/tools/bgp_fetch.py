@@ -246,12 +246,72 @@ def fetch_via_managed_server(url, relay_config, timeout=40):
         return None
     return data, 'image/svg+xml'
 
+TELEGRAM_SAFE_DIM_SUM = 9600
+TELEGRAM_MAX_ASPECT_RATIO = 20.0
+
+
+def _parse_svg_length(value):
+    if not value:
+        return None
+    m = re.match(r'^\s*([0-9]+(?:\.[0-9]+)?)', str(value))
+    if not m:
+        return None
+    val = float(m.group(1))
+    return val if val > 0 else None
+
+
+def svg_target_width(svg_path: Path, default_width: int = 2400, max_dim_sum: int = TELEGRAM_SAFE_DIM_SUM) -> int:
+    try:
+        root = ElementTree.fromstring(svg_path.read_bytes())
+        w = h = None
+        vb = root.attrib.get('viewBox')
+        if vb:
+            parts = [float(x) for x in re.split(r'[\s,]+', vb.strip()) if x]
+            if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+                w, h = parts[2], parts[3]
+        if not (w and h):
+            w = _parse_svg_length(root.attrib.get('width'))
+            h = _parse_svg_length(root.attrib.get('height'))
+        if w and h:
+            ratio = h / w
+            if default_width * (1.0 + ratio) > max_dim_sum:
+                return max(200, int(max_dim_sum / (1.0 + ratio)))
+    except Exception:
+        pass
+    return default_width
+
+
+def clamp_png_dimensions(png_path: Path, max_dim_sum: int = TELEGRAM_SAFE_DIM_SUM):
+    try:
+        from PIL import Image
+    except Exception:
+        return
+    try:
+        with Image.open(png_path) as im:
+            w, h = im.size
+            if w <= 0 or h <= 0 or (w + h) <= max_dim_sum:
+                return
+            if max(w, h) / max(1, min(w, h)) > TELEGRAM_MAX_ASPECT_RATIO:
+                return
+            scale = max_dim_sum / float(w + h)
+            new_w = max(1, int(w * scale))
+            new_h = max(1, int(h * scale))
+            resample = getattr(Image, 'Resampling', Image).LANCZOS
+            resized = im.resize((new_w, new_h), resample)
+            tmp_path = png_path.with_suffix('.tmp.png')
+            resized.save(tmp_path, format='PNG', optimize=True)
+            tmp_path.replace(png_path)
+    except Exception:
+        pass
+
+
 def svg_to_png(svg_path: Path, png_path: Path):
     # Try every available renderer. A single sharp/cairosvg failure must not
     # prevent the bundled librsvg fallback from producing the BGP image.
     import subprocess, shutil
 
     errors = []
+    target_width = svg_target_width(svg_path)
 
     def valid_output():
         return png_path.is_file() and png_path.stat().st_size > 0
@@ -265,8 +325,9 @@ def svg_to_png(svg_path: Path, png_path: Path):
     try:
         import cairosvg
         reset_output()
-        cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), output_width=2400)
+        cairosvg.svg2png(url=str(svg_path), write_to=str(png_path), output_width=target_width)
         if valid_output():
+            clamp_png_dimensions(png_path)
             return
         raise RuntimeError('converter produced an empty PNG')
     except Exception as e:
@@ -278,6 +339,7 @@ def svg_to_png(svg_path: Path, png_path: Path):
         try:
             subprocess.check_call(['node', str(node_converter), str(svg_path), str(png_path)])
             if valid_output():
+                clamp_png_dimensions(png_path)
                 return
             raise RuntimeError('converter produced an empty PNG')
         except Exception as e:
@@ -286,9 +348,10 @@ def svg_to_png(svg_path: Path, png_path: Path):
 
     if shutil.which('rsvg-convert'):
         try:
-            subprocess.check_call(['rsvg-convert', '-w', '2400', '-f', 'png',
+            subprocess.check_call(['rsvg-convert', '-w', str(target_width), '-f', 'png',
                                    '-o', str(png_path), str(svg_path)])
             if valid_output():
+                clamp_png_dimensions(png_path)
                 return
             raise RuntimeError('converter produced an empty PNG')
         except Exception as e:
@@ -298,8 +361,9 @@ def svg_to_png(svg_path: Path, png_path: Path):
     if shutil.which('magick'):
         try:
             subprocess.check_call(['magick', '-density', '300', str(svg_path),
-                                   '-resize', '2400x1800>', str(png_path)])
+                                   '-resize', f'{target_width}x>', str(png_path)])
             if valid_output():
+                clamp_png_dimensions(png_path)
                 return
             raise RuntimeError('converter produced an empty PNG')
         except Exception as e:

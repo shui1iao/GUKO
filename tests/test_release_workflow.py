@@ -68,7 +68,7 @@ class ActualCurrentReleaseNotesTest(unittest.TestCase):
         capture && index($0, "## [") == 1 { exit }
         capture { print }'''
         notes=subprocess.check_output(['awk','-v','version='+version,program,str(ROOT/'CHANGELOG.md')],text=True)
-        self.assertIn('EBUSY',notes)
-        self.assertIn('原地覆写',notes)
+        self.assertIn('Photo_invalid_dimensions',notes)
+        self.assertIn('Cloudflare',notes)
+        self.assertNotIn('## [0.7.6]',notes)
         self.assertNotIn('## [0.7.5]',notes)
-        self.assertNotIn('## [0.7.3]',notes)

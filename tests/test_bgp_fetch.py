@@ -331,6 +331,56 @@ class BGPFetchTest(unittest.TestCase):
             self.assertIsNotNone(generated.await_args)
             self.assertIsNone(generated.await_args.args[1])
 
+    def test_tall_svg_reduces_target_width_below_telegram_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            svg = Path(tmp) / "tall.svg"
+            svg.write_bytes(
+                b'<svg xmlns="http://www.w3.org/2000/svg" width="256pt" height="824pt" viewBox="0 0 256 824"/>'
+            )
+            width = bgp.svg_target_width(svg)
+            self.assertLess(width, 2400)
+            self.assertLessEqual(width + width * (824 / 256), bgp.TELEGRAM_SAFE_DIM_SUM + 2)
+
+    def test_clamp_png_dimensions_resizes_oversized_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "oversized.png"
+            bot.Image.new("RGB", (2400, 7725), (255, 255, 255)).save(png, format="PNG")
+            bgp.clamp_png_dimensions(png)
+            with bot.Image.open(png) as im:
+                self.assertLessEqual(im.size[0] + im.size[1], bgp.TELEGRAM_SAFE_DIM_SUM)
+
+    def test_send_telegram_photo_resizes_oversized_and_falls_back_to_document(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            oversized = Path(tmp) / "big.png"
+            bot.Image.new("RGB", (2400, 7725), (255, 255, 255)).save(oversized, format="PNG")
+            sent_dims = []
+
+            async def fake_send_photo(_chat_id, photo=None, **_kwargs):
+                with bot.Image.open(photo) as im:
+                    sent_dims.append(im.size)
+
+            client = SimpleNamespace(send_photo=AsyncMock(side_effect=fake_send_photo), send_document=AsyncMock())
+            asyncio.run(bot.send_telegram_photo(client, 1, oversized))
+            self.assertEqual(len(sent_dims), 1)
+            self.assertLessEqual(sent_dims[0][0] + sent_dims[0][1], bot.TELEGRAM_PHOTO_SAFE_DIM_SUM)
+            client.send_document.assert_not_called()
+
+            extreme = Path(tmp) / "extreme.png"
+            bot.Image.new("RGB", (100, 2500), (255, 255, 255)).save(extreme, format="PNG")
+            client2 = SimpleNamespace(send_photo=AsyncMock(), send_document=AsyncMock())
+            asyncio.run(bot.send_telegram_photo(client2, 1, extreme))
+            client2.send_photo.assert_not_called()
+            client2.send_document.assert_awaited_once()
+
+            normal = Path(tmp) / "normal.png"
+            bot.Image.new("RGB", (800, 600), (255, 255, 255)).save(normal, format="PNG")
+            client3 = SimpleNamespace(
+                send_photo=AsyncMock(side_effect=RuntimeError("Photo_invalid_dimensions")),
+                send_document=AsyncMock(),
+            )
+            asyncio.run(bot.send_telegram_photo(client3, 1, normal))
+            client3.send_document.assert_awaited_once()
+
 
 if __name__ == "__main__":
     unittest.main()

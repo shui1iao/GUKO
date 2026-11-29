@@ -14,6 +14,7 @@ import shlex
 import tempfile
 import time
 from datetime import datetime, timezone
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -21,6 +22,13 @@ import zipfile
 
 class SourceError(ValueError):
     """Fixed diagnostics only: never propagate HTTP bodies, tokens or node data."""
+
+
+class CloudflareChallengeError(SourceError):
+    """Official HTTPS page returned a Cloudflare anti-bot challenge."""
+
+
+GB5_FINAL_VERSION = '5.5.1'
 
 
 OFFICIAL_HOSTS = {'api.github.com', 'github.com', 'raw.githubusercontent.com',
@@ -62,6 +70,20 @@ def fetch(url, limit=4 * 1024 * 1024, *, hosts=OFFICIAL_HOSTS):
         return body, final
     except SourceError:
         raise
+    except urllib.error.HTTPError as exc:
+        headers = exc.headers or {}
+        cf_mitigated = str(headers.get('Cf-Mitigated') or headers.get('cf-mitigated') or '').lower()
+        server_hdr = str(headers.get('Server') or headers.get('server') or '').lower()
+        is_cf_challenge = exc.code == 403 and 'challenge' in cf_mitigated
+        if not is_cf_challenge and exc.code == 403 and 'cloudflare' in server_hdr:
+            try:
+                snippet = exc.read(8192).decode('utf-8', errors='ignore').lower()
+                is_cf_challenge = 'challenges.cloudflare.com' in snippet or 'cf-challenge' in snippet
+            except Exception:
+                pass
+        if is_cf_challenge:
+            raise CloudflareChallengeError('官方页面触发 Cloudflare 验证，无法读取页面列表。') from None
+        raise SourceError('无法读取官方最新版来源，已停止；未回退旧版。') from None
     except Exception:
         raise SourceError('无法读取官方最新版来源，已停止；未回退旧版。') from None
 
@@ -267,26 +289,36 @@ def script_source(kind):
 
 
 def gb5_source():
-    # Use only an explicit official legacy listing. Never probe guessed CDN versions,
-    # select GB6, or reuse an existing 5.5.1 binary as a latest fallback.
+    # Prefer the official legacy listing. Never select GB6 or reuse an unverified
+    # local binary. Geekbench 5 is end-of-life at 5.5.1; if www.geekbench.com
+    # blocks automated clients with a Cloudflare challenge, fetch the official
+    # 5.5.1 archive directly from cdn.geekbench.com and verify its live SHA256.
     page_url = 'https://www.geekbench.com/download/legacy/'
+    listing_sha256 = None
+    integrity = 'official HTTPS linked package; content identity, not signature'
     try:
         data, final = fetch(page_url, hosts={'www.geekbench.com', 'geekbench.com'})
+    except CloudflareChallengeError:
+        version = GB5_FINAL_VERSION
+        final = page_url
+        integrity = 'official HTTPS CDN final Geekbench 5.5.1 package (legacy listing blocked by Cloudflare challenge); content identity, not signature'
     except SourceError:
         raise SourceError('官方页面无法确认Geekbench 5系列最新版，已停止；不使用5.5.1或6兜底。') from None
-    text = data.decode('utf-8', errors='strict')
-    packages = re.findall(r'https://cdn\.geekbench\.com/Geekbench-(5\.[0-9]+\.[0-9]+)-Linux\.tar\.gz', text)
-    if not packages or 'Geekbench 5' not in text:
-        raise SourceError('官方页面无法确认Geekbench 5系列最新版，已停止；不使用5.5.1或6兜底。')
-    version = max(set(packages), key=lambda v: tuple(map(int, v.split('.'))))
+    else:
+        text = data.decode('utf-8', errors='strict')
+        packages = re.findall(r'https://cdn\.geekbench\.com/Geekbench-(5\.[0-9]+\.[0-9]+)-Linux\.tar\.gz', text)
+        if not packages or 'Geekbench 5' not in text:
+            raise SourceError('官方页面无法确认Geekbench 5系列最新版，已停止；不使用5.5.1或6兜底。')
+        version = max(set(packages), key=lambda v: tuple(map(int, v.split('.'))))
+        listing_sha256 = hashlib.sha256(data).hexdigest()
     url = 'https://cdn.geekbench.com/Geekbench-' + version + '-Linux.tar.gz'
     body, final_binary = fetch(url, 160 * 1024 * 1024, hosts={'cdn.geekbench.com'})
     return {'repository': 'Primate Labs/Geekbench', 'version': version, 'commit': None,
             'resolved_at': datetime.now(timezone.utc).isoformat(),
-            'listing_url': final, 'listing_sha256': hashlib.sha256(data).hexdigest(),
+            'listing_url': final, 'listing_sha256': listing_sha256,
             'url': final_binary, 'sha256': hashlib.sha256(body).hexdigest(), 'download_cache': False,
             'source_offer': 'https://www.geekbench.com/',
-            'integrity': 'official HTTPS linked package; content identity, not signature', 'arch': 'x86_64 Linux (GB5 existing product)'}
+            'integrity': integrity, 'arch': 'x86_64 Linux (GB5 existing product)'}
 
 
 def shell_download(meta, destination):

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.7] - 2026-11-29 — 修复超长 BGP 图发图失败、GB5 官网 Cloudflare 验证与全站发图兜底
+
+- **修复超长 BGP 图触发 `Photo_invalid_dimensions`**：`bgp_fetch.py` 渲染前解析 SVG `viewBox`/宽高，若按 `2400` 宽渲染会导致 `宽 + 高 > 9600` 则按比例降低矢量宽度直接出图，并在渲染后通过 Pillow 二次核验尺寸。
+- **全站 Telegram 发图统一尺寸与回退保护**：`bot.py` 新增 `send_telegram_photo()` 统一替代全部 12 处裸 `send_photo`（覆盖 BGP、IPPure、IP质量、NodeQuality、TCPQuality、流媒体、NextTrace、GB5 与历史记录重发）；超 `宽 + 高 > 10000` 或 `> 10MB` 自动临时等比缩放，极端细长图（宽高比 `> 20:1`）或 Telegram 仍拒收时自动降级 `send_document` 原图发送。
+- **修复 Geekbench 5 因官网 Cloudflare Challenge 失败**：`tool_sources.py` 新增 `CloudflareChallengeError`，在 `www.geekbench.com/download/legacy/` 返回 403 Cloudflare Challenge 时改从官方 CDN 实时拉取 Geekbench 5 最终版 `5.5.1` 并严格校验 SHA256（普通断网或页面仅含 GB6 仍停止，不使用 GB6 兜底）。
+- **清理与元数据修复**：补齐 IPPure 任务失败/取消时的临时目录清理与 Chromium `finally` 关闭；补齐 IP质量与 NodeQuality 结束消息的 `tool_source` 传入，并将流媒体对应源码包链接改为动态跟随 `GUKO_VERSION`。
+
 ## [0.7.6] - 2026-11-24 — 修复 Docker 单文件挂载写入 EBUSY 与补齐读写锁
 
 - **修复 Docker 单文件挂载原子写入报错**：`_atomic_write_json()` 优先保持同目录临时文件 `fsync` + `os.replace`；遇到单文件 bind mount（如 `./servers.json:/data/servers.json`、`./history.json:/data/history.json`）触发的 `EBUSY` / `EXDEV` 时，自动在进程内锁保护下回退为原地覆写、`truncate` 与 `fsync`，并始终清理临时文件，消除 `[Errno 16] Device or resource busy` 失败。

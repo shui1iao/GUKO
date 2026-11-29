@@ -110,6 +110,22 @@ class FrozenSourceTest(unittest.TestCase):
         with patch.object(t,'fetch',return_value=(b'Geekbench 6 https://cdn.geekbench.com/Geekbench-6.6.6-Linux.tar.gz','https://www.geekbench.com/download/legacy/')) as fetch:
             with self.assertRaises(t.SourceError):t.gb5_source()
             self.assertEqual(fetch.call_count,1)
+    def test_gb5_cloudflare_challenge_uses_official_cdn_551_with_live_sha256(self):
+        archive=b'fake-gb5-tarball'
+        cdn_url='https://cdn.geekbench.com/Geekbench-5.5.1-Linux.tar.gz'
+        def fake_fetch(url,*args,**kw):
+            if url=='https://www.geekbench.com/download/legacy/':
+                raise t.CloudflareChallengeError('cf challenge')
+            if url==cdn_url:
+                return archive,cdn_url
+            raise AssertionError(f'unexpected url: {url}')
+        with patch.object(t,'fetch',side_effect=fake_fetch) as fetch:
+            meta=t.gb5_source()
+        self.assertEqual(fetch.call_count,2)
+        self.assertEqual(meta['version'],'5.5.1')
+        self.assertEqual(meta['url'],cdn_url)
+        self.assertEqual(meta['sha256'],digest(archive))
+        self.assertIsNone(meta['listing_sha256'])
     def test_nexttrace_asset_is_task_local_and_unknown_arch_stops(self):
         r={'repository':'nxtrace/NTrace-core','version':'v-test','commit':SHA,'assets':[]}
         with patch.object(t,'latest_release',return_value=r),patch.object(t,'release_asset',return_value=(b'bin',{'path':'/task/cache/hash','sha256':'a'*64})) as asset:

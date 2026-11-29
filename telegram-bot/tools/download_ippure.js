@@ -30,6 +30,7 @@ function arg(name, fallback = '') {
     }
   }
   const browser = await chromium.launch(launchOptions);
+  try {
   const context = await browser.newContext({
     acceptDownloads: true,
     viewport: { width: 1440, height: 1200 },
@@ -114,8 +115,10 @@ function arg(name, fallback = '') {
   const filename = suggested && suggested.toLowerCase().endsWith('.png') ? suggested : `IPPure-${ip}-${Date.now()}.png`;
   const out = path.join(outdir, filename);
   await download.saveAs(out);
-  await browser.close();
   console.log(out);
+  } finally {
+    await browser.close().catch(() => {});
+  }
 })().catch(err => {
   console.error(err.stack || err.message || String(err));
   process.exit(1);
