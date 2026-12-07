@@ -43,7 +43,7 @@ async def main():
         job={'kind':'stream','status':'running','server':server['name'],'server_id':server['id'],'started_at':bot.iso_now()}
         with patch.dict(bot.JOBS,{'offline':job},clear=True),patch.object(bot,'kind_result_dir',return_value=folder),patch.object(bot,'HISTORY_JSON',folder/'history.json'),patch.object(u,'remote_run',new=AsyncMock(return_value=(1,raw,'OFFLINE MOCK stderr',None))) as remote,patch.object(bot,'render_ansi_png',side_effect=render),patch.object(bot,'run_ansi_subprocess',side_effect=capture_process):
             await bot.run_stream_task(api,1,server,'offline')
-            remote.assert_awaited_once();assert remote.call_args.kwargs=={'family':'auto','identity_out':{}}
+            remote.assert_awaited_once();assert remote.call_args.kwargs=={'family':'4','identity_out':{}}
             api.send_photo.assert_awaited_once();api.send_message.assert_not_awaited()
             result=bot.JOBS['offline'];assert result['status']=='inconclusive' and result['exit_code']==1
             assert len(result['media_paths'])==1 and 'supplement' not in result

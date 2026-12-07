@@ -57,12 +57,27 @@ class ValidatorTest(unittest.TestCase):
             self.assertIn('实际出口',bot.stream_menu_text({'name':'fixture','country':'us','host':'fixture.invalid'}))
         for family in ('auto','4','6'):
             cmd=u.execution_command('a'*32,'b'*64,family=family)
-            self.assertEqual(cmd.count('exec "$work/probe"'),1);self.assertIn('--extra-family '+family,cmd)
+            self.assertEqual(cmd.count('exec "$work/probe"'),1);self.assertIn('--family '+family,cmd)
+            self.assertNotIn('--extra-family',cmd)
             for forbidden in ('--region','curl ','apt ','pip ','pkill'):self.assertNotIn(forbidden,cmd)
+        self.assertIn('--family 4',u.execution_command('a'*32,'b'*64))
+        self.assertIn('--family 4',bot._script_command_text('stream'))
+        self.assertNotIn('--extra-family',bot._script_command_text('stream'))
+        self.assertIn('整份报告固定使用 IPv4',bot.stream_menu_text({'name':'fixture'}))
         with self.assertRaises(ValueError):u.execution_command('a'*32,'b'*64,region='jp')
         with self.assertRaises(ValueError):u.execution_command('a'*32,'b'*64,family='4;bad')
 
 class TaskTest(unittest.IsolatedAsyncioTestCase):
+    async def test_current_and_legacy_stream_buttons_launch_ipv4_without_new_menu(self):
+        for action in ('stream','streamrun'):
+            server={'id':'fixture','name':'OFFLINE MOCK','host':'fixture.invalid'}
+            api=object()
+            q=SimpleNamespace(data=action+':fixture',answer=AsyncMock(),edit_message_text=AsyncMock(),message=SimpleNamespace(chat_id=1))
+            with patch.object(bot,'guard',new=AsyncMock(return_value=True)),patch.object(bot,'find_server_by_id',return_value=server),patch.object(bot,'launch_job',return_value='job') as launch,patch.object(bot,'bot_task_started_notice',new=AsyncMock()) as notice:
+                await bot.on_button(SimpleNamespace(callback_query=q),SimpleNamespace(bot=api))
+            launch.assert_called_once_with(server,'stream',bot.run_stream_task,api,1,server,region='IPv4 · 实际出口自动地区',ip_mode='4')
+            q.edit_message_text.assert_not_awaited();notice.assert_awaited_once()
+
     async def task(self,name='jp',render_error=False,send_error=False,artifact_error=False,storage_error=False):
         server={'id':'fixture','name':'OFFLINE MOCK','host':'fixture.invalid','country':'us'} # deliberately different inventory
         api=SimpleNamespace(send_photo=AsyncMock(),send_message=AsyncMock())
@@ -84,7 +99,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                         return real(path,*args,**kwargs)
                     with patch.object(Path,'write_text',write):await bot.run_stream_task(api,1,server,'fixturejob')
                 else:await bot.run_stream_task(api,1,server,'fixturejob')
-                job=copy.deepcopy(bot.JOBS['fixturejob']);remote.assert_awaited_once();self.assertEqual(remote.call_args.kwargs,{'family':'auto','identity_out':{}})
+                job=copy.deepcopy(bot.JOBS['fixturejob']);remote.assert_awaited_once();self.assertEqual(remote.call_args.kwargs,{'family':'4','identity_out':{}})
                 self.assertEqual(job['status'],'inconclusive');self.assertEqual(job['exit_code'],1);self.assertNotIn('supplement',job);self.assertNotIn('rrc_status',job)
                 self.assertEqual(len(bot.load_history()),1);self.assertIsNotNone(job.get('duration_sec'))
                 if not render_error:self.assertEqual(api.send_photo.await_count,1)
@@ -181,7 +196,25 @@ class TransportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code,1);self.assertIsNone(cleanup);self.assertEqual(len(calls),3)
         self.assertEqual(hashlib.sha256(calls[1][1]['payload']).hexdigest(),digest)
         self.assertEqual(calls[1][1]['env'],{'FIXTURE_AUTH':'injected-not-logged'})
+        self.assertIn('--family 4',calls[1][0][1]);self.assertNotIn('--extra-family',calls[1][0][1])
         self.assertNotIn('--region',calls[1][0][1]);self.assertIn('/proc/$pid/exe',calls[2][0][1]);self.assertNotIn('pkill',''.join(call[0][1] for call in calls))
+    async def test_unsupported_family_flag_fails_without_old_cli_fallback(self):
+        calls=[]
+        payload=b'OFFLINE CLI unsupported-flag transport fixture'
+        digest=hashlib.sha256(payload).hexdigest()
+        async def run(args,**kwargs):
+            command=args[-1];calls.append(command)
+            if 'uname -m' in command:return 0,'x86_64\n',''
+            if 'exec "$work/probe"' in command:return 2,'','flag provided but not defined: -family'
+            return 0,'',''
+        with patch.object(u.tool_sources,'stream_source',return_value=(payload,{'binary':{'sha256':digest}})) as source:
+            code,raw_output,stderr,cleanup=await u.remote_run({},lambda server,cmd,**kw:['fixture',cmd],lambda server:None,runner=run)
+        source.assert_called_once_with('amd64')
+        self.assertEqual(code,2);self.assertIsNone(cleanup)
+        self.assertEqual(sum('exec "$work/probe"' in c for c in calls),1)
+        self.assertIn('--family 4',calls[1]);self.assertNotIn('--extra-family',''.join(calls))
+        with self.assertRaises(ValueError):u.validate_output(raw_output,code)
+
     async def test_output_cap_kills_owned_local_process(self):
         with self.assertRaises(ValueError):
             await u.process([sys.executable,'-c','print("x"*65536)'],timeout=3,max_output=128)

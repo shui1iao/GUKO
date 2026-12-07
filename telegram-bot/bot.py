@@ -39,7 +39,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.7').strip() or '0.7.7'
+GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.8').strip() or '0.7.8'
 DATA_DIR = Path(os.environ.get('DATA_DIR', '/data'))
 SERVERS_JSON = Path(os.environ.get('GUKO_INV') or os.environ.get('VPSPILOT_INV') or DATA_DIR / 'servers.json')
 KULIN_BASE_URL = os.environ.get('KULIN_BASE_URL') or os.environ.get('KOMARI_BASE_URL') or ''
@@ -801,11 +801,11 @@ def _script_command_text(kind, **kwargs):
             f'nexttrace {target}'
         )
     if kind == 'stream':
-        mode = str(kwargs.get('ip_mode') or 'auto')
+        mode = str(kwargs.get('ip_mode') or '4')
         if mode not in {'auto', '4', '6'}:
-            raise ValueError('unsupported extra family')
+            raise ValueError('unsupported report address family')
         return ('脚本命令（Service Unlock，每任务官方latest，经SSH校验上传）：\n'
-                f'service-unlock --machine --extra-family {mode} --timeout 6 --workers 4')
+                f'service-unlock --machine --family {mode} --timeout 6 --workers 4')
     if kind == 'ipq':
         suffix = ' -4' if kwargs.get('ip_mode', '4') == '4' else ''
         return '脚本命令：\nbash <(curl -Ls https://IP.Check.Place) -y' + suffix
@@ -1432,7 +1432,7 @@ def stream_menu_text(s):
     return (
         f'🎬 准备在 <b>{safe(s.get("name"))}</b> 跑流媒体检测：\n\n'
         '按实际出口自动识别地区，检测全球＋对应当地服务；识别失败仅检测全球。\n'
-        '一份单框分区报告、一张图；原34项系统选族，新增项自动选择可用地址族。\n'
+        '一份单框分区报告、一张图；整份报告固定使用 IPv4（--family 4）。\n'
         'Unknown表示证据不足或安全限制；可达不等于播放、登录或实际注册成功。'
     )
 
@@ -4136,13 +4136,13 @@ async def run_stream_task(bot, chat_id, s, jid):
     """One native CLI measurement, one JSON/ANSI report and one image."""
     key = (server_id(s), 'stream')
     label = '实际出口自动地区'
-    mode = str(JOBS[jid].get('ip_mode') or 'auto')
+    mode = str(JOBS[jid].get('ip_mode') or '4')
     if mode not in ('4', '6', 'auto'):
-        mode = 'auto'
+        mode = '4'
     token = hashlib.sha256(str(jid).encode()).hexdigest()[:24]
     root = kind_result_dir(s, 'stream-unified') / token
     job = JOBS[jid]
-    job.update(region=label, selected='upstream original report', proto='CLI default core policy; extra-family requested: ' + mode,
+    job.update(region=label, selected='upstream original report', ip_mode=mode, proto='Whole-report address family requested: ' + mode,
                report_format='guko-unified-v1', json_path=None)
     terminal = None
     try:
@@ -5216,8 +5216,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not s:
             await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
             return
-        region_label = '实际出口自动地区'
-        jid = launch_job(s, 'stream', run_stream_task, context.bot, q.message.chat_id, s, region=region_label)
+        region_label = 'IPv4 · 实际出口自动地区'
+        jid = launch_job(s, 'stream', run_stream_task, context.bot, q.message.chat_id, s, region=region_label, ip_mode='4')
         await bot_task_started_notice(context.bot, q.message.chat_id, s, f'流媒体检测（{safe(region_label)}）', jid is not None)
     elif data.startswith('ntask:'):
         sid = data.split(':', 1)[1]

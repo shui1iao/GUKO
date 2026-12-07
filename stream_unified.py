@@ -38,7 +38,7 @@ def _unique_object(pairs):
     return result
 
 
-def validate_output(raw, code, *, family='auto'):
+def validate_output(raw, code, *, family='4'):
     """Minimal --machine execution contract, never business validation.
 
     Exit 1 with a complete envelope is upstream's inconclusive report. We do
@@ -110,11 +110,11 @@ def owned_parent(token):
     return '/tmp/guko-unified.' + token
 
 
-def execution_command(token, digest, region="auto", family="auto"):
+def execution_command(token, digest, region="auto", family="4"):
     if region != 'auto':
         raise ValueError('GUKO new tasks must use exit-country auto')
     if family not in ("auto", "4", "6"):
-        raise ValueError("Invalid extra family")
+        raise ValueError("Invalid report address family")
     parent = owned_parent(token)
     if not re.fullmatch('[0-9a-f]{64}', digest):
         raise ValueError('Invalid binary checksum')
@@ -144,7 +144,7 @@ else echo 'Unified requires an existing SHA256 tool' >&2; exit 127; fi
 [ "${sum%% *}" = __DIGEST__ ] || { echo 'Unified SHA256 mismatch; refusing execution' >&2; exit 65; }
 chmod 700 "$work/probe"
 printf '%s' "$work/probe" > "$parent/executable"
-(unset NO_COLOR; export CLICOLOR_FORCE=1 TERM=xterm-256color COLORTERM=truecolor; exec "$work/probe" --machine --extra-family __FAMILY__ --timeout 6 --workers 4) &
+(unset NO_COLOR; export CLICOLOR_FORCE=1 TERM=xterm-256color COLORTERM=truecolor; exec "$work/probe" --machine --family __FAMILY__ --timeout 6 --workers 4) &
 child=$!
 printf '%s' "$child" > "$parent/pid"
 set +e
@@ -176,11 +176,11 @@ rm -rf -- "$parent"
 '''.replace('__PARENT__', shlex.quote(parent)).replace('__TOKEN__', shlex.quote(token))
 
 
-async def remote_run(server, ssh_args, ssh_env, *, region="auto", family="auto", runner=process, identity_out=None):
+async def remote_run(server, ssh_args, ssh_env, *, region="auto", family="4", runner=process, identity_out=None):
     if region != 'auto':
         raise ValueError('GUKO new tasks must use exit-country auto')
     if family not in ("auto", "4", "6"):
-        raise ValueError("Invalid extra family")
+        raise ValueError("Invalid report address family")
     token = uuid.uuid4().hex
     env = ssh_env(server)
     result, failure, cleanup_error = None, None, None

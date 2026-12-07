@@ -1,8 +1,8 @@
-## v0.7.3 — upstream report executor / 全项目执行器解耦
+## v0.7.8 — whole-report IPv4 streaming checks
 
 每次新任务仍查官方最新、冻结同次资产与源码/hash；普通版本/检测项/地区字段/标题与布局变化不再依赖GUKO白名单或业务复刻。Stream接受稳定`guko-unified-v1` machine信封，安全渲染原terminal并保存原JSON，不重算结论/Unknown/国家。其它工具保必要CLI/报告安全，提取失败完整原文兜底；Kat按受支持配置shape和真实CLI而非普通版本门禁，所有TLS/确认/竞态/不能升级已有核边界保。GB5仍5系，无法确认官方latest5则停。详细逐入口表见[EXECUTOR.md](EXECUTOR.md)。
 
-Ordinary upstream versions/catalogues/layouts no longer need a bot adapter. Actual execution/transport protocol or safety failures still stop, never reuse an older release. Original reports/history/source offers are retained. Publishing is **not** deployment: SG requires a separate fresh idle confirmation and one-service switch. No CLI/short-link change in this release.
+Ordinary upstream versions/catalogues/layouts no longer need a bot adapter. Actual execution/transport protocol or safety failures still stop, never reuse an older release. Original reports/history/source offers are retained. New stream jobs request `--machine --family 4 --timeout 6 --workers 4` for whole-report IPv4, without adding family/region menus. Publication requires the official Service Unlock v0.5.13 supporting `--family`; v0.5.12 does not support it, and there is no `--extra-family` or legacy-stack fallback. Publishing is **not** deployment and does not switch any running instance.
 
 # GUKO
 
@@ -400,7 +400,7 @@ You can also export sanitized config from the Bot:
 
 IPQuality and NodeQuality default to IPv4 only. Add/import detects IPv6 once and persists the address, availability, reason, and timestamp. Menus, selection, and start callbacks read saved state without SSH probes. Saved availability enables dual-stack; saved unavailability hides it with a reason. Actual tests refresh capability within the same SSH invocation. If IPv6 is confirmed disabled or no global address remains, the stale address is cleared and the result explicitly reports missing IPv6 and the updated server state. IPv4 tests can rediscover restored IPv6; SSH/probe command failures, timeouts, and invalid responses never erase known addresses. IPQuality retains both independent reports, including URL-less IPv6 Lite, and preserves partial results on timeout.
 
-GUKO can enable IP quality, NodeQuality, TCPQuality, streaming unlock checks, NextTrace, GB5, BGP images, IPPure images, and other tools as needed. The streaming entry uploads and SHA256-verifies the official latest Service Unlock standalone binary frozen with same-release checksums and full source through existing SSH authentication, then runs it once with default actual-exit-country auto selection. Failure/unmapped country selects global with a reason. Its single-frame PNG and JSON are from one measurement; no legacy RRC/supplement tasks or remote runtime installation. Native34 remain system-selected; only extra probes use their resolved family. Complete exit1/Unknown reports are valid, with renderer/storage/delivery errors separate from probe results. Legacy two-image history is retained. TCPQuality is organized into five task-focused entries: carrier quality, return path, international connectivity, carrier speed test, and complete test. Carrier quality and return-path checks support IPv4 or IPv6 when configured; international connectivity uses IPv4 as supported upstream. Speed-test and complete-test entries show a traffic warning and require confirmation to prevent accidental runs. The complete test runs carrier IPv4/IPv6, international connectivity, and carrier speed tests; CERNET checks are excluded. Report-producing modes upload results to `tcpquality.ibsgss.uk`, while return-path mode sends text directly. Related buttons can be disabled with environment variables.
+GUKO can enable IP quality, NodeQuality, TCPQuality, streaming unlock checks, NextTrace, GB5, BGP images, IPPure images, and other tools as needed. The streaming entry uploads and SHA256-verifies the official latest Service Unlock standalone binary frozen with same-release checksums and full source through existing SSH authentication, then runs it once with default actual-exit-country auto selection. Failure/unmapped country selects global with a reason. Its single-frame PNG and JSON are from one measurement; no legacy RRC/supplement tasks or remote runtime installation. The whole report, native/extra checks and exit-country detection use IPv4 through `--family 4`, requiring official CLI v0.5.13; v0.5.12 is unsupported and there is no `--extra-family` fallback. Complete exit1/Unknown reports are valid, with renderer/storage/delivery errors separate from probe results. Legacy two-image history is retained. TCPQuality is organized into five task-focused entries: carrier quality, return path, international connectivity, carrier speed test, and complete test. Carrier quality and return-path checks support IPv4 or IPv6 when configured; international connectivity uses IPv4 as supported upstream. Speed-test and complete-test entries show a traffic warning and require confirmation to prevent accidental runs. The complete test runs carrier IPv4/IPv6, international connectivity, and carrier speed tests; CERNET checks are excluded. Report-producing modes upload results to `tcpquality.ibsgss.uk`, while return-path mode sends text directly. Related buttons can be disabled with environment variables.
 
 ---
 
@@ -445,15 +445,18 @@ Original portions: MIT. Unified integration modifications: AGPL-3.0-only; the co
 The public Dockerfile builds linux/amd64 and linux/arm64 independently of private
 local images. Every new task resolves official latest metadata and freezes its
 binary, hashes and complete source; failures never fall back to old cache.
-The explicit v0.5.7 raw156/single-probe-regional contract is supported; unknown future
-contracts stop. Existing history is not rerun or relabelled.
+The stable `guko-unified-v1` execution envelope is supported without interpreting
+business catalogues or layouts. New jobs request whole-report IPv4 with `--family 4`;
+official CLI v0.5.13 publication and dependency verification must precede GUKO
+publication. Unknown execution protocols stop. Existing history is not rerun or relabelled.
 
-`python scripts/build-source.py` creates tracked exact GUKO Corresponding Source;
+`python scripts/build-source.py` creates `dist/guko-v0.7.8-source.zip` and SHA256SUMS
+from tracked exact GUKO Corresponding Source (excluding unused historical CLI bundles);
 per-task CLI complete source is offered independently at its frozen release.
 No inventory, credentials, private fonts or recursive generated archives are
 included. MIT/AGPL obligations and third-party notices remain intact.
 
-## Kat proxy integration (v0.7.1)
+## Kat proxy integration (unchanged in v0.7.8)
 
 SS and AnyTLS each have one entry reading all supported Kat instances through
 a bounded POSIX/systemd/proc snapshot, parsed inside GUKO. Existing nodes never
@@ -470,4 +473,4 @@ not connectivity or effective-credential verification. Unknown TLS export is mar
 unsupported, never silently insecure. Release verification uses offline regressions and isolated containers, not live
 measurements, installations or Telegram messages. Publishing does not deploy.
 
-Exact Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.1/guko-v0.7.1-source.zip ; verify SHA256SUMS in the same Release. OCI revision identifies the source commit. MIT/AGPL and third-party notices remain applicable.
+After publication, exact Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.8/guko-v0.7.8-source.zip ; verify SHA256SUMS in the same Release. OCI revision identifies the source commit. MIT/AGPL and third-party notices remain applicable.

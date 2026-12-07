@@ -1,4 +1,4 @@
-# GUKO v0.7.3 — modified integration
+# GUKO v0.7.8 — modified integration
 
 Original GUKO portions retain the MIT LICENSE and existing notices. The unified
 integration (stream_unified.py, kat_proxy.py, tool_sources.py and modified
@@ -15,7 +15,10 @@ release and match GitHub asset digests and SUMS. Immutable download URLs, exact
 release tag/commit, architecture and hashes are recorded in task/history
 `tool_source`; the exact source ZIP is retained in the content-addressed local
 download cache and its immutable official URL is the task's source offer.
-No fixed v0.5.4 binary, old cache or historical source ZIP is a fallback.
+No fixed old binary, old cache or historical source ZIP is a fallback.
+New stream tasks request whole-report IPv4 with --family 4. Publication requires
+the official v0.5.13 CLI supporting --family; v0.5.12 does not support it.
+There is no fallback to --extra-family or a legacy mixed CLI/script stack.
 The executor accepts the stable guko-unified-v1 machine envelope; ordinary
 release versions, raw business fields/catalogues and report layouts are not
 interpreted or whitelisted. Unknown envelope protocols and unsafe/incomplete
@@ -23,8 +26,9 @@ transport are rejected. Original terminal/report content remains upstream-owned.
 
 Historical reports and their original version/source evidence are not rerun or
 relabelled. Old reports without version evidence remain without such evidence.
-The legacy stream-unified files in Git are historical v0.5.4 artifacts only;
-they are not copied by the normal Dockerfile or used by any new task. A local
+The legacy stream-unified files in Git are historical v0.5.11 artifacts only;
+they are excluded from the public Docker build context and GUKO source ZIP,
+and are not used by any new task. A local
 overlay based on the exact deployed image can inherit those unreachable files.
 
 The exact public Corresponding Source is the matching release source ZIP and
@@ -40,10 +44,10 @@ source offer is that immutable repository tree plus the actual Server evidence;
 existing-node reads do not run or download a manager. Original GUKO MIT portions,
 AGPL integration obligations and all third-party notices remain preserved.
 
-## Public v0.7.3 source offer
+## Public v0.7.8 source offer
 
-This release supersedes the preceding local-only delivery status. Exact full
-Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.3/guko-v0.7.3-source.zip
+After publication, this version must offer its exact full
+Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.8/guko-v0.7.8-source.zip
 with SHA256SUMS from the same release. Public image OCI version/revision identify
 this release commit. Private local overlay recipes remain in historical Git only,
 not this public build input. The public Dockerfile builds independently;

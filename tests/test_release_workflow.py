@@ -56,6 +56,8 @@ class ExactReleaseAssetsTest(unittest.TestCase):
         self.assertNotIn('FROM guko-local:',text)
         self.assertNotIn('COPY local-source.tar.gz',text)
         self.assertIn('guko-v${GUKO_VERSION}-source.zip',text)
+        self.assertNotIn('COPY stream-unified',text)
+        self.assertIn('stream-unified/',(ROOT/'.dockerignore').read_text())
         for module in ('kat_proxy.py','tool_sources.py','stream_unified.py'):
             self.assertIn(module,text)
         compile_step=(ROOT/'.github/workflows/ci.yml').read_text()
@@ -68,7 +70,8 @@ class ActualCurrentReleaseNotesTest(unittest.TestCase):
         capture && index($0, "## [") == 1 { exit }
         capture { print }'''
         notes=subprocess.check_output(['awk','-v','version='+version,program,str(ROOT/'CHANGELOG.md')],text=True)
-        self.assertIn('Photo_invalid_dimensions',notes)
-        self.assertIn('Cloudflare',notes)
-        self.assertNotIn('## [0.7.6]',notes)
-        self.assertNotIn('## [0.7.5]',notes)
+        self.assertIn('--family 4',notes)
+        self.assertIn('v0.5.13',notes)
+        self.assertIn('v0.5.12',notes)
+        self.assertNotIn('## [',notes)
+        self.assertNotIn('Photo_invalid_dimensions',notes)

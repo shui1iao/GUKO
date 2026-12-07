@@ -1,10 +1,10 @@
-# GUKO v0.7.3 — 全入口执行器契约表
+# GUKO v0.7.8 — 全入口执行器契约表
 
-每次新任务官方查新（metadata nonce/no-cache）、同次freeze版本/commit/asset/hash/source身份；缓存只省下载、不省查新，失败不偷偷退旧。没有任意未来协议猜测或provider框架。普通业务目录、地区字段、标题顺序/报告布局和源码重构不再需要静态放行；下表只有真正执行/传输/安全边界。HTTPS固定commit内容hash是内容身份，不冒独立签名。普通发布不等于SG部署。
+每次新任务官方查新（metadata nonce/no-cache）、同次freeze版本/commit/asset/hash/source身份；缓存只省下载、不省查新，失败不偷偷退旧。没有任意未来协议猜测或provider框架。普通业务目录、地区字段、标题顺序/报告布局和源码重构不再需要静态放行；下表只有真正执行/传输/安全边界。HTTPS固定commit内容hash是内容身份，不冒独立签名。公开发布不自动部署任何实例。
 
 | 入口/实际run | 官方来源与冻结 | 旧耦合 → 本次改法 | 仅保必要接口/安全/报告 | 证据（离线） |
 |---|---|---|---|---|
-| Stream / run_stream_task | shui1iao/service-unlock正式latest；uname架构、同发行binary/SUMS/完整vendor许可source ZIP及asset SHA256 | 去精确0.5.8、原生/extra目录、country/分组、source祖先、字段/状态/Unknown/颜色/布局复刻；删除stream_terminal/stream_platforms/unified_catalogue与旧RRC死helper | `--machine --extra-family auto/4/6 --timeout 6 --workers 4`；guko-unified-v1最小完整envelope/report对象/原terminal；退出0/完整1；JSON重复/nonfinite/UTF8/大小/危险控制拒。原JSON+terminal/PNG，渲染失败同次原文，历史/sourceoffer保；仅owned PID/exe/目录清理 | test_stream_unified全部0.5.8真实CLI HTTPmock fixture、未来增删字段/国家/布局、历史双图与0.5.4/6/7；test_executor_decouple未来v99；test_unified_cleanup实际native子进程 |
+| Stream / run_stream_task | shui1iao/service-unlock正式latest；uname架构、同发行binary/SUMS/完整vendor许可source ZIP及asset SHA256 | 去精确0.5.8、原生/extra目录、country/分组、source祖先、字段/状态/Unknown/颜色/布局复刻；删除stream_terminal/stream_platforms/unified_catalogue与旧RRC死helper | `--machine --family 4 --timeout 6 --workers 4`（默认整份 IPv4；发布前须先有支持 `--family` 的 CLI 正式版 v0.5.13，v0.5.12 不支持，不退回 `--extra-family`）；guko-unified-v1最小完整envelope/report对象/原terminal；退出0/完整1；JSON重复/nonfinite/UTF8/大小/危险控制拒。原JSON+terminal/PNG，渲染失败同次原文，历史/sourceoffer保；仅owned PID/exe/目录清理 | test_stream_unified全部0.5.8真实CLI HTTPmock fixture、未来增删字段/国家/布局、历史双图与0.5.4/6/7；test_executor_decouple未来v99；test_unified_cleanup实际native子进程 |
 | TCP / run_tcpquality_task | ibsgss/TcpQuality正式latest→同commit runTcpQuality.sh/core.sh，各hash与RAW_BASE | 去源码TCPQUALITY/函数内容token指纹；保持实际no-rootfs能力检测，不猜普通revision | 官方wrapper `--rootfs-help`实际usage须支持--no-rootfs；core请求模式参数`--help`真实解析后才执行；原IPv4/6/intl/route/all选项保。官方tcpquality.ibsgss.uk URL/原PNG安全；布局提取失败保原输出/历史，不因无可选图片冒测失败 | test_tcpquality既有模式/PNG/失败/历史；test_executor_decouple本地generated-shell sentinel，普通源码重构通过、缺no-rootfs或参数拒时不运行 |
 | IPQ / run_ip_quality_task | https://IP.Check.Place → xykt/IPQuality/ip.sh当前入口，固定commit/hash并核入口同内容 | 去Report.Check.Place源码token门禁；旧标题/footer/边界只是可选图片提取 | 官方`-y [-4]`；原IPv4/双栈、Lite无URL与完整exit1处理保。官方Report.Check.Place链接路径/原ANSI保持；新标题/布局保完整原输出，提取/PNG/发送失败独立 | test_ipquality_upstream、test_ipq_protocol_selection、test_ansi_integration、test_executor_decouple新标题完整长输出 |
 | NQ / run_nq_task | https://run.NodeQuality.com → LloydAsp/NodeQuality/NodeQuality.sh当前入口同commit/hash | 去日志名/cleanup实现token门禁；不再sed改官方脚本；本次原stdout可选切片代替依赖cleanup源码拼写 | 保自选4分项、答题stdin、-4/双栈及官方-d任务目录；原nodequality.com/r与Check.Place/GB链接不重上传。当前分项原日志/tee stdout仍原ANSI PNG，未来布局不识别保完整原输出/历史；不改NQ内置依赖 | test_nq_protocol_selection、test_ansi_integration真实无网shell/分项PNG/cleanup；test_executor_decouple重排原stdout及未来原文/exit2失败 |
@@ -21,4 +21,4 @@
 - 新信封format或必要命令、参数、文件路径/数据shape真的变化才需适配；不按业务字段/未知国家/普通release停，也不把可选提取失败说成检测失败。非0退出/参数拒绝明确失败或保已生成部分报告提示，不伪造成功。
 - Stream安全仅支持原terminal文本+SGR，不允许OSC/游标控制/隐藏活跃传输。未运行真实业务全平台/Spotify/登录/注册/跑分/安装/TG消息。未来v99等是明确测试fixture，不是上游已发布或现场结果。
 - 既有TLS、凭据、共享核、前置、用户确认、竞态、下载来源/hash、safe path、取消timeout owned cleanup与历史被动重发是安全契约，不是待删除的业务白名单。未知shape不能导出猜测节点。
-- MIT/AGPL与历史上游通知完整保，完整准确Corresponding Source见本版Release ZIP；每次外部工具的实际版本/source随该任务记录。SG仅准备本版，正式发行不自动部署。
+- MIT/AGPL与历史上游通知完整保，完整准确Corresponding Source见本版Release ZIP；每次外部工具的实际版本/source随该任务记录。正式发行不自动部署；CLI v0.5.13 正式发行及同发行双架构资产/完整源码核验是本版发布前置条件。
