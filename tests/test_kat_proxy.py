@@ -100,7 +100,7 @@ def consolidated_fixture(entries=None, state='active', marks=None):
 def capabilities(**changes):
     data = {'manage_api': 1, 'version': '0.9.0', 'layout': 'kat.service+config.json',
             'kinds': ['ss', 'anytls', 'trojan', 'socks5'], 'actions': ['install'],
-            'install_flags': ['--host', '--port', '--sha256', '--yes']}
+            'install_flags': ['--host', '--name', '--port', '--sha256', '--yes']}
     data.update(changes)
     return json.dumps(data, separators=(',', ':')) + '\n'
 
@@ -208,7 +208,7 @@ class KatContractTests(unittest.TestCase):
         plan,packet,_=consolidated_fixture([named_inbound('anytls')]);k.parse_nodes('ss',plan,frame(packet))
         digest = k.validate_capabilities(capabilities(), 'ss', 'example.invalid', '12345', existing=True)
         command = k.install_command('ss', 'example.invalid', '12345', plan, reuse_source(), digest)
-        self.assertIn('manage install ss --host example.invalid --port 12345 --sha256 '+('a'*64)+' --yes', command)
+        self.assertIn('manage install ss --host example.invalid --name ss --port 12345 --sha256 '+('a'*64)+' --yes', command)
         self.assertIn('binary=/usr/local/bin/kat', command)
         self.assertIn('"$binary" manage capabilities', command)
         self.assertIn(plan['digest'], command)
@@ -265,6 +265,60 @@ class ConsolidatedKatTests(unittest.TestCase):
         self.assertEqual(nodes[1]['tls_paths'][1], ('/etc/kat/anytls/old.key', True))
         plan['instances'][0]['markers']['TLS.anytls-old'] = 'random-insecure'
         with self.assertRaises(k.KatError): k.parse_nodes('anytls', plan, frame(packet))
+
+    def test_ss_adopted_marker_allows_ss_and_anytls_reads(self):
+        plan, packet, _ = consolidated_fixture(marks={'Adopted.ss': '20261211T012438Z'})
+        for kind in k.KINDS:
+            with self.subTest(kind=kind):
+                nodes = k.parse_nodes(kind, plan, frame(packet))
+                self.assertEqual(len(nodes), 1)
+                self.assertTrue(k.is_installed(kind, plan, nodes))
+
+    def test_socks5_adopted_marker_has_no_tls_protocol_requirement(self):
+        socks = {'name': 'socks5', 'protocol': 'socks5', 'listen': '[::]:1080',
+                 'socks5': {'username': 'fixture-user', 'password': 'fixture-password'}}
+        entries = [named_inbound('ss'), named_inbound('anytls'), socks]
+        plan, packet, _ = consolidated_fixture(entries, marks={'Adopted.socks5': '20261211T012438Z'})
+        for kind in k.KINDS:
+            self.assertEqual(len(k.parse_nodes(kind, plan, frame(packet))), 1)
+
+    def test_global_adopted_marker_is_separate_from_scoped_tls(self):
+        plan, packet, _ = consolidated_fixture(marks={'Adopted': '20261211T012438Z'})
+        for kind in k.KINDS:
+            self.assertEqual(len(k.parse_nodes(kind, plan, frame(packet))), 1)
+        self.assertEqual(plan['instances'][0]['markers']['Adopted'], '20261211T012438Z')
+
+    def test_migrated_all_inbounds_adopted_preserve_tls_and_named_exports(self):
+        entries = [named_inbound('ss'), named_inbound('ss', 'ss-extra', 8444),
+                   named_inbound('anytls'), named_inbound('anytls', 'anytls-taipei101', 9443),
+                   {'name': 'socks5', 'protocol': 'socks5', 'listen': '[::]:1080'},
+                   {'name': 'trojan', 'protocol': 'trojan', 'listen': '[::]:444',
+                    'tls': {'cert': '/etc/kat/trojan/cert.pem', 'key': '/etc/kat/trojan/key.pem'}}]
+        marks = {'Adopted.' + entry['name']: '20261211T012438Z' for entry in entries}
+        marks.update({'Adopted': '20261210T000000Z', 'TLS.trojan': 'provided', 'SNI.trojan': 'example.invalid'})
+        plan, packet, _ = consolidated_fixture(entries, marks=marks)
+        for kind in k.KINDS:
+            nodes = k.parse_nodes(kind, plan, frame(packet))
+            self.assertEqual({node['name'] for node in nodes}, {entry['name'] for entry in entries if entry['protocol'] == k.PROTOCOL[kind]})
+            self.assertTrue(all(node['tls_supported'] for node in nodes))
+        self.assertEqual(plan['instances'][0]['markers']['SNI.trojan'], 'example.invalid')
+
+    def test_invalid_adopted_stamp_or_scope_always_raises_kat_error(self):
+        for marker in ('Adopted', 'Adopted.ss', 'Adopted.anytls'):
+            for stamp in ('', 'invalid-secret', '2026-12-11T012438Z', '20261211T012438',
+                          '20261211t012438z', '２０２６１２１１T012438Z'):
+                with self.subTest(marker=marker, stamp=stamp), self.assertRaises(k.KatError):
+                    plan, packet, _ = consolidated_fixture(marks={marker: stamp})
+                    k.parse_nodes('anytls', plan, frame(packet))
+        for marker in ('Adopted.not-here', 'Adopted.', 'AdoptedX'):
+            with self.subTest(marker=marker), self.assertRaises(k.KatError):
+                plan, packet, _ = consolidated_fixture(marks={marker: '20261211T012438Z'})
+                k.parse_nodes('anytls', plan, frame(packet))
+        # The shape validator itself must not expose split()/regex type errors.
+        data = {'inbounds': [named_inbound('ss')]}
+        for marks in ({'Adopted': 'bad'}, {'Adopted.ss': None}, {'unscoped': 'bad'}, {None: 'bad'}):
+            with self.subTest(marks=marks), self.assertRaises(k.KatError):
+                k.validate_consolidated(data, marks)
 
     def test_consolidated_shape_and_markers_fail_closed(self):
         for mode in ('missing-name', 'duplicate-name', 'reserved-mismatch', 'unknown-marker', 'unscoped-marker',
@@ -348,6 +402,17 @@ class ConsolidatedKatTests(unittest.TestCase):
             if mode == 'marker': bad['instances'][0]['markers']['TLS.anytls'] = 'legacy-insecure'
             with self.subTest(mode=mode), self.assertRaises(k.KatError):
                 k.verify_install('ss', before, bad, [] if mode == 'missing-managed' else nodes)
+
+    def test_readback_rejects_auto_named_addition_instead_of_managed_kind(self):
+        for kind in k.KINDS:
+            entries = [named_inbound(kind, kind + '-taipei101', 9443)]
+            before, packet, _ = consolidated_fixture(entries)
+            k.parse_nodes(kind, before, frame(packet))
+            for name in (kind + '-2', kind + '-3'):
+                after, packet, _ = consolidated_fixture(entries + [named_inbound(kind, name)])
+                nodes = k.parse_nodes(kind, after, frame(packet))
+                with self.subTest(kind=kind, name=name), self.assertRaises(k.KatError):
+                    k.verify_install(kind, before, after, nodes)
 
     def test_new_layout_snapshot_and_command_authority_checks_remain_strict(self):
         for field, bad_value in (('DropInPaths=', 'DropInPaths=/etc/systemd/system/kat.service.d/x.conf'),

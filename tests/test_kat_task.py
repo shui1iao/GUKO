@@ -170,7 +170,7 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(remote.await_count, 3)
         install = remote.await_args_list[2].args[1]
         self.assertIn('kat-0.9.0-linux-amd64.sha256', install)
-        self.assertIn('manage install ss --host example.invalid --sha256 ' + meta['server']['sha256'] + ' --yes', install)
+        self.assertIn('manage install ss --host example.invalid --name ss --sha256 ' + meta['server']['sha256'] + ' --yes', install)
         self.assertNotIn('python3', install)
         self.assertEqual(bot.JOBS['job']['status'], 'done')
 
@@ -185,7 +185,7 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.JOBS['job']['status'], 'failed')
             self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_REQUIRED)
 
-    async def test_auto_named_kind_2_readback_is_accepted_without_new_install_offer(self):
+    async def test_auto_named_readback_is_refused_and_never_claimed_success(self):
         for kind in k.KINDS:
             bot.KAT_INSTALL_CONFIRMATIONS.clear(); token = await self.ticket(kind)
             other = 'ss' if kind == 'anytls' else 'anytls'
@@ -197,9 +197,9 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
                 bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
             with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, capabilities()), (0, 'GUKO_KAT_INSTALL_RC:0\n')])):
                 await bot.run_kat_task(self.api, 7, SERVER, 'job', kind, 'kat-confirmed', 11, token)
-            self.assertEqual(bot.JOBS['job']['status'], 'done')
+            self.assertEqual(bot.JOBS['job']['status'], 'failed')
             self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
-            self.assertIn(kind + '-2', bot.JOBS['job']['log'])
+            self.assertIn('未发现唯一预期Kat新入站', bot.JOBS['job']['log'])
 
     async def test_additional_nodes_do_not_hide_missing_managed_name(self):
         plan, packet, _ = consolidated_fixture([named_inbound('ss', 'ss-extra')])
@@ -210,12 +210,12 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.KAT_INSTALL_CONFIRMATIONS), 1)
         self.assertIn('ss-extra', bot.JOBS['job']['log'])
 
-    async def test_confirmed_install_adds_managed_inbound_beside_additional_nodes(self):
+    async def test_additional_only_install_uses_managed_name_and_next_view_offers_no_install(self):
         for kind in k.KINDS:
             with self.subTest(kind=kind):
                 bot.JOBS['job'] = {}
                 token = await self.ticket(kind)
-                entries = [named_inbound(kind, kind + '-extra', 9443)]
+                entries = [named_inbound(kind, kind + '-taipei101', 9443)]
                 before, packet, _ = consolidated_fixture(entries)
                 prior = before, k.parse_nodes(kind, before, frame(packet))
                 after, packet, _ = consolidated_fixture(entries + [named_inbound(kind)])
@@ -225,8 +225,19 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, capabilities()), (0, 'GUKO_KAT_INSTALL_RC:0\n')])) as remote:
                     await bot.run_kat_task(self.api, 7, SERVER, 'job', kind, 'kat-confirmed', 11, token)
                 self.assertEqual(bot.JOBS['job']['status'], 'done')
-                self.assertIn('install ' + kind, remote.await_args_list[2].args[1])
+                self.assertIn('manage install ' + kind + ' --host example.invalid --name ' + kind,
+                              remote.await_args_list[2].args[1])
                 self.assertEqual(len(bot.JOBS['job']['proxy_snapshot']['instances']), 2)
+                self.assertEqual(after['configs'][k.CONFIG]['inbounds'][:-1], entries)
+                self.assertTrue(k.is_installed(kind, *post))
+                self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
+                # A later view must see the exact managed name and never offer another install.
+                bot.JOBS['job'] = {}
+                with patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=post)), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote, patch.object(bot, 'offer_kat_install', AsyncMock()) as offer:
+                    await bot.run_kat_task(self.api, 7, SERVER, 'job', kind, 'view', 11, None)
+                self.assertEqual(bot.JOBS['job']['status'], 'done')
+                offer.assert_not_awaited(); remote.assert_not_awaited(); resolve.assert_not_awaited()
+                self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
 
     async def test_post_install_rejects_changes_to_other_inbounds(self):
         token = await self.ticket()

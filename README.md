@@ -460,7 +460,7 @@ make check
 
 ## Kat代理契约（v0.7.9，2026-12-10）
 
-SS/AnyTLS读取仅用目标已有POSIX shell、systemctl/proc/coreutils作有界快照，GUKO侧解析；不运行远端Kat/Manager view/status/check，不需要远端Python，不访问节点API，不写配置或启停服务。识别新布局 `/etc/systemd/system/kat.service` + `/etc/kat/config.json`，以及旧布局kat-*实例和实际Kat进程锚定的自定义unit；多JSON/多inbound逐项保留。新布局按唯一入站name对应 `KatManagerTLS.<name>` / `KatManagerSNI.<name>`，包括迁移后的附加入站；新旧布局混存、孤立JSON、缺失/重复name或标记错配一律拒绝；有限发现不完整、未知wrapper/drop-in/相对路径/替换exe、残缺或旧后端冲突一律停止，不当作未安装。完全任意名字且停止、无运行进程锚定的自定义unit，不能据本功能宣称全机不存在；若留下相关Kat配置痕迹则拒绝安装。
+SS/AnyTLS读取仅用目标已有POSIX shell、systemctl/proc/coreutils作有界快照，GUKO侧解析；不运行远端Kat/Manager view/status/check，不需要远端Python，不访问节点API，不写配置或启停服务。识别新布局 `/etc/systemd/system/kat.service` + `/etc/kat/config.json`，以及旧布局kat-*实例和实际Kat进程锚定的自定义unit；多JSON/多inbound逐项保留。新布局按唯一入站name对应 `KatManagerTLS.<name>` / `KatManagerSNI.<name>`，包括迁移后的附加入站；全局 `KatManagerAdopted` 与 `KatManagerAdopted.<name>` 只核时间戳格式，后者须对应真实入站，不受协议限制。新旧布局混存、孤立JSON、缺失/重复name或标记错配一律拒绝；有限发现不完整、未知wrapper/drop-in/相对路径/替换exe、残缺或旧后端冲突一律停止，不当作未安装。完全任意名字且停止、无运行进程锚定的自定义unit，不能据本功能宣称全机不存在；若留下相关Kat配置痕迹则拒绝安装。
 
 SS2022读取ss.key、2017读取ss.password；SS/AnyTLS每inbound单身份，非空users拒绝。AnyTLS省略tls用已知随机内存证书语义；明确匹配legacy-insecure的单cert/key仅核文件元信息、不读私钥。其它显式TLS/ACME或绑定可达性不明时标unsupported，不编SNI/指纹、不降级为insecure、不宣称完整成功。客户端输出保精确secret及IPv6/Surge转义；AnyTLS URI编码/，Mihomo带udp:true；多节点消息完整分页，不用旧三段/3600字符截断。
 
@@ -468,9 +468,9 @@ SS2022读取ss.key、2017读取ss.password；SS/AnyTLS每inbound单身份，非�
 
 新布局以name恰好为ss/anytls判断受管入站是否已安装（inactive/failed也算）；附加入站照常导出，但不替代受管入站。存在任何旧布局Kat单元时不发起安装，提示先在机器上执行 `kat manage migrate`（需要 Kat ≥0.9.0），GUKO不执行迁移。
 
-确认安装后再次完整发现，下载前还核身份/hash；只调用内核内置 `kat manage install ss|anytls --host … [--port …] --sha256 … --yes`。新布局仅追加缺失受管入站并热重载；无kat.service时才创建服务并启动。安装输出不回传凭据日志；结束后重新只读采集真实unit/config/内核身份，确认唯一新入站出现（接受ss/anytls或自动命名的ss-2/anytls-2），原有全部入站、顶层全局配置和已有TLS/SNI标记未改变；不能仅靠成功文字报成功，失败不自动重试、升级或接管自定义第二实例。
+确认安装后再次完整发现，下载前还核身份/hash；只调用内核内置 `kat manage install <kind> --host … --name <kind> [--port …] --sha256 … --yes`。新布局仅追加缺失受管入站并热重载；无kat.service时才创建服务并启动。安装输出不回传凭据日志；结束后重新只读采集真实unit/config/内核身份，确认唯一新入站的name恰好是所选ss/anytls（不接受自动命名的-2/-3），再次查看即识别为已安装，不再提供安装，原有全部入站、顶层全局配置和已有TLS/SNI标记未改变；不能仅靠成功文字报成功，失败不自动重试、升级或接管自定义第二实例。
 
-新装依赖 Kat-Server ≥0.9.0 的内置管理功能，但不以版本号放行：执行 `kat manage capabilities`，严格校验有界单行JSON、manage_api=1、布局、install动作、所选协议及实际使用的install_flags（包括--yes）。已有 `/usr/local/bin/kat` 时完全不下载、不升级；不支持时提示「该机 Kat 内核不支持内置管理，请先升级内核（kat manage update 或手动升级到 ≥0.9.0）」。无内核才解析官方正式latest，冻结同发行binary/.sha256并在远端校验后探测能力；latest仍为不含manage的0.8.4时安全拒绝，不退旧安装渠道、不apt安装依赖。capabilities由GUKO本地解析，远端不需要Python/jq。探测和安装各使用自动清理的临时目录；新内核安装阶段会再次下载同一冻结资产并校验相同capabilities字节摘要，避免跨SSH保留可执行文件。`tests/test_kat_*.py` / `tests/test_tool_sources.py` 覆盖能力缺失/坏JSON/超限、已有旧内核拒绝、同源SHA256、脚本无Python依赖、确认及竞态保护。
+新装依赖 Kat-Server ≥0.9.0 的内置管理功能，但不以版本号放行：执行 `kat manage capabilities`，严格校验有界单行JSON、manage_api=1、布局、install动作、所选协议及实际使用的install_flags（包括--name和--yes）。已有 `/usr/local/bin/kat` 时完全不下载、不升级；不支持时提示「该机 Kat 内核不支持内置管理，请先升级内核（kat manage update 或手动升级到 ≥0.9.0）」。无内核才解析官方正式latest，冻结同发行binary/.sha256并在远端校验后探测能力；latest仍为不含manage的0.8.4时安全拒绝，不退旧安装渠道、不apt安装依赖。capabilities由GUKO本地解析，远端不需要Python/jq。探测和安装各使用自动清理的临时目录；新内核安装阶段会再次下载同一冻结资产并校验相同capabilities字节摘要，避免跨SSH保留可执行文件。`tests/test_kat_*.py` / `tests/test_tool_sources.py` 覆盖能力缺失/坏JSON/超限、已有旧内核拒绝、同源SHA256、脚本无Python依赖、确认及竞态保护。
 
 本次本地验证仅离线回归（已有镜像隔离运行）；不构建/发布镜像，不运行真实流媒体扫描/测速跑分/代理安装或TG测试。公开发布不自动切换运营实例。
 

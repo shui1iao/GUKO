@@ -42,13 +42,18 @@ class CapabilitiesTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(k.KatError):
                 self.check(capabilities(**change))
 
-    def test_every_used_flag_required_including_yes_and_port_only_when_used(self):
+    def test_every_used_flag_required_including_name_yes_and_port_only_when_used(self):
         flags = json.loads(capabilities())['install_flags']
         for missing in flags:
             raw = capabilities(install_flags=[f for f in flags if f != missing])
             with self.subTest(missing=missing), self.assertRaises(k.KatError):
                 self.check(raw, '443')
-        self.assertEqual(len(self.check(capabilities(install_flags=['--host', '--sha256', '--yes']))), 64)
+        self.assertEqual(len(self.check(capabilities(install_flags=['--host', '--name', '--sha256', '--yes']))), 64)
+
+    def test_missing_name_capability_refuses_even_with_other_install_flags(self):
+        flags = json.loads(capabilities())['install_flags']
+        with self.assertRaises(k.KatError):
+            self.check(capabilities(install_flags=[flag for flag in flags if flag != '--name']))
 
     def test_oversized_output_refuses_before_json_parse_and_existing_hint_is_fixed(self):
         with patch.object(k, 'loads', side_effect=AssertionError('Never parse oversized output')):
@@ -112,7 +117,7 @@ class ManageShellTest(unittest.TestCase):
         self.assertEqual(result.stdout, 'GUKO_KAT_INSTALL_RC:0\n')
         self.assertNotIn('private-password', result.stdout + result.stderr)
         args = (self.root / 'installed').read_text().splitlines()
-        self.assertEqual(args, ['manage', 'install', 'ss', '--host', 'example.invalid', '--port', '443',
+        self.assertEqual(args, ['manage', 'install', 'ss', '--host', 'example.invalid', '--name', 'ss', '--port', '443',
                                 '--sha256', self.source['server']['sha256'], '--yes'])
         urls = (self.root / 'downloads').read_text().splitlines()
         self.assertEqual(len(urls), 4)

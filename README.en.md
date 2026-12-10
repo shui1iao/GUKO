@@ -468,8 +468,10 @@ a bounded POSIX/systemd/proc snapshot, parsed inside GUKO. The new layout is
 `/etc/systemd/system/kat.service` with `/etc/kat/config.json`; inbound names map
 exactly to `KatManagerTLS.<name>` / `KatManagerSNI.<name>` comments. Every SS and
 AnyTLS inbound, including migrated additional names and IPv6 listeners, is exported.
-Legacy per-instance units/JSON and unscoped markers remain readable. Mixed layouts,
-orphan JSON in the new layout, duplicate/missing names or mismatched markers are
+Global `KatManagerAdopted` and scoped `KatManagerAdopted.<name>` validate only the
+stamp format, plus an existing inbound name for scoped markers, without protocol
+restrictions. Legacy per-instance units/JSON and unscoped markers remain readable.
+Mixed layouts, orphan JSON in the new layout, duplicate/missing names or mismatched markers are
 rejected rather than inferred. Existing nodes never
 run Kat management, require remote Python or change files/services. Unknown or
 conflicting authority fails closed. VLESS new actions and executors are removed;
@@ -480,16 +482,17 @@ Only a separate, expiring, user/chat/server/protocol-bound confirmation may inst
 a missing managed inbound (name exactly `ss` or `anytls`, regardless of service
 state). Additional names do not substitute for the managed inbound. Any legacy Kat
 unit blocks installation with an instruction to run `kat manage migrate` (requires
-Kat ≥0.9.0) on the machine first; GUKO never migrates. `kat manage install ss|anytls
---host … [--port …] --sha256 … --yes` appends and hot-reloads the shared configuration,
-creating/starting the service only when absent. Readback requires exactly one new
-inbound (`ss`/`anytls` or auto-named `ss-2`/`anytls-2`) and unchanged previous inbounds,
-global configuration and existing TLS/SNI markers. Missing prerequisites stop;
-dependencies are never installed and existing shared kernels are never upgraded.
+Kat ≥0.9.0) on the machine first; GUKO never migrates. `kat manage install <kind>
+--host … --name <kind> [--port …] --sha256 … --yes` appends and hot-reloads the shared
+configuration, creating/starting the service only when absent. Readback requires exactly one new
+inbound named exactly `ss`/`anytls`, with unchanged previous inbounds, global
+configuration and existing TLS/SNI markers. Auto-named `-2`/`-3` additions are refused;
+a later view recognizes the managed name and does not offer another installation.
+Missing prerequisites stop; dependencies are never installed and existing shared kernels are never upgraded.
 
 New installation needs Kat-Server ≥0.9.0 built-in management, checked through bounded,
 single-line `kat manage capabilities` JSON: manage_api=1, matching layout, install
-action, selected kind and every used install flag (including --yes). Existing
+action, selected kind and every used install flag (including --name and --yes). Existing
 `/usr/local/bin/kat` is used without any download or upgrade. Unsupported kernels
 are refused with an explicit instruction to upgrade first (`kat manage update` or
 manually to ≥0.9.0). Only a missing kernel resolves official stable latest, freezing

@@ -99,7 +99,11 @@ else:
 PYHELP
 
 git add -A
-git commit -m "Release v$version"
+if git diff --cached --quiet; then
+  echo 'Version files already prepared; using current HEAD'
+else
+  git commit -m "Release v$version"
+fi
 git push origin HEAD:main
 sha=$(git rev-parse HEAD)
 repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)

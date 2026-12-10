@@ -443,10 +443,22 @@ def validate_consolidated(data, marks):
             reject()
         names[name] = inbound
     for key, value in marks.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            reject()
         if key == 'SHA256':
             continue
-        marker, name = key.split('.', 1)
-        if name not in names or not value or names[name].get('protocol') not in ('anytls', 'trojan'):
+        if key == 'Adopted':
+            if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', value):
+                reject()
+            continue
+        marker, sep, name = key.partition('.')
+        if not sep or marker not in ('TLS', 'SNI', 'Adopted') or name not in names:
+            reject()
+        if marker == 'Adopted':
+            if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', value):
+                reject()
+            continue
+        if not value or names[name].get('protocol') not in ('anytls', 'trojan'):
             reject()
         if marker == 'SNI':
             tls = names[name].get('tls')
@@ -491,7 +503,7 @@ def verify_install(kind, before, after, nodes):
     previous = before['configs'][CONFIG] if before['layout'] == 'consolidated' else {'inbounds': []}
     old_names = {i['name'] for i in previous['inbounds']}
     added = [i for i in current['inbounds'] if i['name'] not in old_names]
-    if (len(added) != 1 or added[0]['name'] not in (kind, kind + '-2')
+    if (len(added) != 1 or added[0]['name'] != kind
             or added[0]['protocol'] != PROTOCOL[kind]
             or not any(n['name'] == added[0]['name'] for n in nodes)):
         reject('安装后未发现唯一预期Kat新入站，未宣称成功；请手动检查')
@@ -689,7 +701,7 @@ def install_arguments(kind, host, default_port):
         reject()
     if default_port and (not str(default_port).isascii() or not str(default_port).isdigit() or not 1 <= int(default_port) <= 65535):
         reject('Kat默认端口不合法，已停止')
-    args = ['manage', 'install', kind, '--host', host]
+    args = ['manage', 'install', kind, '--host', host, '--name', kind]
     if default_port:
         args += ['--port', str(default_port)]
     return args

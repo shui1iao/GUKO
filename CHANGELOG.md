@@ -2,9 +2,10 @@
 
 ## [0.7.9] - 2026-12-10 — Kat 内置管理与单服务布局
 
-- Kat只读发现支持 `kat.service` / `/etc/kat/config.json`，按入站name匹配TLS/SNI标记，完整导出SS/AnyTLS受管及附加入站、IPv6监听；保留旧多实例/多JSON与旧标记读取，新旧混存或不一致形状拒绝。
+- Kat只读发现支持 `kat.service` / `/etc/kat/config.json`，按入站name匹配TLS/SNI标记，完整导出SS/AnyTLS受管及附加入站、IPv6监听；保留旧多实例/多JSON与旧标记读取，新旧混存或不一致形状拒绝。修复Adopted校验：全局与按name作用域的时间戳单独处理，允许SS/SOCKS5等全部真实入站，不误套TLS/SNI协议限制；非法标记统一KatError。
 - 新装改用 Kat-Server ≥0.9.0 的内置 `kat manage`，不按版本门禁：校验有界capabilities JSON、manage_api、布局、协议、动作及所用参数；远端不需要Python3，不再下载独立管理脚本。已有内核只复用、不下载或升级；不支持manage时明确提示先升级。无内核才冻结官方正式latest binary及同源.sha256并双端校验SHA256；latest仍为0.8.4时能力检查安全拒绝。
-- 保留二次确认、前后快照/config hash与竞态保护；安装仅追加并热重载，回读核验唯一新入站（包括自动命名的 `<kind>-2`），其它入站/全局配置/已有TLS/SNI标记不变。旧布局拒装，提示先手动运行 `kat manage migrate`（需要 Kat ≥0.9.0）；不自动迁移或补装依赖。
+- 保留二次确认、前后快照/config hash与竞态保护；安装显式传 `--name <kind>` 并将--name列入必需能力，仅追加并热重载；回读核验唯一新入站名恰好为所选ss/anytls，其它入站/全局配置/已有标记不变，避免仅有同协议附加入站时重复追加-2/-3节点。旧布局拒装，提示先手动运行 `kat manage migrate`（需要 Kat ≥0.9.0）；不自动迁移或补装依赖。
+- 修复release.sh在版本文件已准备、无暂存差异时因空提交中断：跳过提交复用当前HEAD，保留原有main精确CI校验及打tag流程，有改动仍正常提交。
 - 版本保持0.7.9，同步中英文README/执行器契约和离线回归；不涉及现网安装、发布或部署。
 
 ## [0.7.8] - 2026-12-07 — 流媒体完整报告默认 IPv4
