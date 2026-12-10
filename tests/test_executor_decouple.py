@@ -71,21 +71,12 @@ class RuntimeCapabilityTest(unittest.TestCase):
                 source={'raw_base':f'https://raw.githubusercontent.com/ibsgss/TcpQuality/{SHA}','files':{n:{'url':f'https://raw.githubusercontent.com/ibsgss/TcpQuality/{SHA}/{n}','sha256':hashlib.sha256((root/n).read_bytes()).hexdigest()} for n in ('runTcpQuality.sh','runTcpQuality-core.sh')}}
                 result=subprocess.run(['sh','-c',bot.tcpquality_remote_command('v4',source)],capture_output=True,env=self.environment(root,mark),timeout=10)
                 self.assertEqual(result.returncode,0 if bad=='none' else 65,result.stderr);self.assertEqual(mark.exists(),bad=='none')
-    def test_kat_required_cli_parser_failure_stops_before_sentinel_mutation(self):
-        for compatible in (True,False):
-            with self.subTest(compatible=compatible),tempfile.TemporaryDirectory() as td:
-                root=Path(td);marker=root/'would-mutate';flags="['--host','--port','--binary','--sha256','--version']" if compatible else "['--host']"
-                manager=("import argparse,os\nfrom pathlib import Path\np=argparse.ArgumentParser(add_help=False)\np.add_argument('--help',action='store_true')\np.add_argument('action');p.add_argument('kind')\nfor flag in "+flags+":p.add_argument(flag)\na=p.parse_args()\nif a.help:raise SystemExit(0)\nPath(os.environ['MOCK_RUN_MARKER']).write_text('LOCAL SENTINEL ONLY')\n").encode()
-                bodies={'kat.sh':b'#!/bin/sh\n# refactored wrapper not capability proof','kat_manager.py':manager,'kat_config.py':b'# refactored helper','core':b'OFFLINE mock core'}
-                for n,b in bodies.items():(root/n).write_bytes(b)
-                self.fakecurl(root)
-                meta=lambda n:{'url':f'https://raw.githubusercontent.com/shui1iao/Kat-Manager/{SHA}/{n}','sha256':hashlib.sha256(bodies[n]).hexdigest()}
-                source={'commit':SHA,'files':{n:meta(n) for n in ('kat.sh','kat_manager.py','kat_config.py')},'server':{'mode':'new','version':'v99.12.34','sha256':meta('core')['sha256'],'binary':meta('core')}}
-                with patch.object(t,'KAT_MANAGER_COMMIT',SHA),patch.object(t,'KAT_MANAGER_SHA256',{n:meta(n)['sha256'] for n in source['files']}):
-                    command=k.install_command('ss','example.invalid','',{'layout':'absent','paths':[],'config_hashes':{},'digest':'a'*64},source)
-                tail='umask 077; work='+command.split('umask 077; work=',1)[1]
-                result=subprocess.run(['sh','-c',tail],capture_output=True,env=self.environment(root,marker),timeout=10)
-                self.assertEqual(result.returncode,0 if compatible else 65,result.stderr);self.assertEqual(marker.exists(),compatible);self.assertNotIn(b'usage:',result.stdout)
+    def test_future_kat_capabilities_not_version_or_source_token_gated(self):
+        from test_kat_proxy import capabilities
+        digest = k.validate_capabilities(capabilities(version='99.12.34'), 'ss', 'example.invalid', '')
+        self.assertEqual(len(digest), 64)
+        with self.assertRaises(k.KatError):
+            k.validate_capabilities(capabilities(install_flags=['--host']), 'ss', 'example.invalid', '')
 
 class RawReportFallback(unittest.IsolatedAsyncioTestCase):
     async def test_new_title_and_layout_output_not_lost_for_ipq_tcp_nq(self):

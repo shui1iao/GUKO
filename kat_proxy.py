@@ -22,7 +22,10 @@ MAX_TOTAL = 4 << 20
 MAX_WIRE = 18 << 20
 SNAPSHOT_EXIT = 20
 ERROR = 'Kat发现不完整、配置不受支持或存在后端冲突；已拒绝安装/修改，请手动检查'
-MIGRATE = '存在旧布局Kat单元；GUKO不发起安装，请先在机器上执行 Kat-Manager 的 bash kat.sh migrate'
+MIGRATE = '存在旧布局Kat单元；GUKO不发起安装，请先在机器上运行 kat manage migrate（需要 Kat ≥0.9.0）'
+MANAGE_REQUIRED = '该机 Kat 内核不支持内置管理，请先升级内核（kat manage update 或手动升级到 ≥0.9.0）'
+MANAGE_UNSUPPORTED = 'Kat 内核内置管理能力不兼容，已拒绝新装；需要 Kat-Server ≥0.9.0 的 kat manage（按实际能力校验，不按版本放行）'
+MAX_CAPABILITIES = 16384
 CONFIG = '/etc/kat/config.json'
 INBOUND_NAME = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}'
 HEAD = 'GUKO_KAT_V1\n'
@@ -271,7 +274,7 @@ def unit_config(raw, consolidated=False):
         if not line or line.startswith('#'):
             if line.startswith('# KatManager'):
                 key, sep, value = line[12:].partition('=')
-                # Kat-Manager 0.2.0 keeps a legacy unit's adoption stamp per inbound (or once, globally).
+                # The layout keeps a legacy unit's adoption stamp per inbound (or once, globally).
                 valid = (key in ('SHA256', 'Adopted') or re.fullmatch(r'(TLS|SNI|Adopted)\.' + INBOUND_NAME, key)) if consolidated else key in ('SHA256', 'TLS', 'SNI', 'Adopted')
                 if not sep or not valid or key in marks:
                     reject()
@@ -363,7 +366,7 @@ def discovery(raw):
             paths.add(path)
         consolidated = any(i['unit'] == 'kat.service' for i in instances)
         if consolidated and len(instances) != 1:
-            reject('新旧Kat布局混存，已拒绝安装/导出；请先在机器上检查并执行 Kat-Manager 的 bash kat.sh migrate')
+            reject('新旧Kat布局混存，已拒绝安装/导出；请先在机器上运行 kat manage migrate（需要 Kat ≥0.9.0）')
         if consolidated and paths != {CONFIG}:
             reject()
         legacy = {}
@@ -480,25 +483,27 @@ def require_installable(plan):
 
 
 def verify_install(kind, before, after, nodes):
-    """Require the managed addition, preserving ALL previous inbound content."""
+    """Require exactly one new managed addition, preserving ALL previous content."""
     require_installable(before)
-    if after['layout'] != 'consolidated' or not is_installed(kind, after, nodes):
+    if kind not in KINDS or after['layout'] != 'consolidated':
         reject('安装后未发现新布局的受管Kat入站，未宣称成功；请手动检查')
     current = after['configs'][CONFIG]
-    added = [i for i in current['inbounds'] if i['name'] == kind]
-    if len(added) != 1 or added[0]['protocol'] != PROTOCOL[kind]:
-        reject()
+    previous = before['configs'][CONFIG] if before['layout'] == 'consolidated' else {'inbounds': []}
+    old_names = {i['name'] for i in previous['inbounds']}
+    added = [i for i in current['inbounds'] if i['name'] not in old_names]
+    if (len(added) != 1 or added[0]['name'] not in (kind, kind + '-2')
+            or added[0]['protocol'] != PROTOCOL[kind]
+            or not any(n['name'] == added[0]['name'] for n in nodes)):
+        reject('安装后未发现唯一预期Kat新入站，未宣称成功；请手动检查')
+    name = added[0]['name']
     if before['layout'] == 'consolidated':
-        previous = before['configs'][CONFIG]
-        rest = dict(current, inbounds=[i for i in current['inbounds'] if i['name'] != kind])
+        rest = dict(current, inbounds=[i for i in current['inbounds'] if i['name'] != name])
         old_marks = before['instances'][0]['markers']
         new_marks = {key: value for key, value in after['instances'][0]['markers'].items()
-                     if key not in ('TLS.' + kind, 'SNI.' + kind)}
+                     if key not in ('TLS.' + name, 'SNI.' + name)}
         if (json.dumps(rest, sort_keys=True, separators=(',', ':')) != json.dumps(previous, sort_keys=True, separators=(',', ':'))
                 or new_marks != old_marks):
             reject('安装后其它Kat入站/全局配置/TLS标记发生变化，未宣称成功；请手动检查')
-    elif len(current['inbounds']) != 1:
-        reject('安装后出现非预期Kat入站，未宣称成功；请手动检查')
 
 
 def parse_nodes(kind, plan, raw):
@@ -662,7 +667,7 @@ def render(kind, host, nodes):
 
 
 PREFLIGHT = r'''
-for t in bash python3 curl sha256sum mktemp timeout; do
+for t in bash curl sha256sum mktemp timeout; do
  command -v "$t" >/dev/null 2>&1 || bad
 done
 [ "$(uname -s)" = Linux ] || bad
@@ -676,54 +681,111 @@ def preflight_command():
     return SHELL + '\n' + PREFLIGHT
 
 
-def install_command(kind, host, default_port, plan, source):
-    """A final discovery+configuration guard BEFORE downloads or mutation.
-
-    The Manager lock and own install refusal remain additional guardrails. No
-    update action, dependency bootstrap or implicit installation from ensure.
-    """
-    from tool_sources import shell_download, validate_kat_source
+def install_arguments(kind, host, default_port):
     if kind not in KINDS:
         reject()
-    require_installable(plan)
-    validate_kat_source(source)
     host = checked_string(host)
     if not re.fullmatch(r'[A-Za-z0-9.:_-]+', host):
         reject()
     if default_port and (not str(default_port).isascii() or not str(default_port).isdigit() or not 1 <= int(default_port) <= 65535):
         reject('Kat默认端口不合法，已停止')
-    if set(plan['paths']) != set(plan.get('config_hashes',{})):
+    args = ['manage', 'install', kind, '--host', host]
+    if default_port:
+        args += ['--port', str(default_port)]
+    return args
+
+
+def validate_capabilities(raw, kind, host, default_port, *, existing=False):
+    """Strict bounded JSON parsing stays in GUKO, never requires remote Python/jq."""
+    message = MANAGE_REQUIRED if existing else MANAGE_UNSUPPORTED
+    args = install_arguments(kind, host, default_port)
+    required = {arg for arg in args if arg.startswith('--')} | {'--sha256', '--yes'}
+    try:
+        if not isinstance(raw, str) or len(raw.encode('utf-8')) > MAX_CAPABILITIES or len(raw.splitlines()) != 1:
+            reject()
+        data = loads(raw.encode('utf-8'))
+        if (not isinstance(data, dict) or type(data.get('manage_api')) is not int or data['manage_api'] != 1
+                or data.get('layout') != 'kat.service+config.json'):
+            reject()
+        for key in ('kinds', 'actions', 'install_flags'):
+            if not isinstance(data.get(key), list) or any(not isinstance(v, str) for v in data[key]):
+                reject()
+        if kind not in data['kinds'] or 'install' not in data['actions'] or not required.issubset(data['install_flags']):
+            reject()
+    except (KatError, UnicodeError):
+        reject(message)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def install_guard(plan):
+    """Both discovery identity and the parsed configuration bytes must match."""
+    if not re.fullmatch(r'[0-9a-f]{64}', plan['digest']) or set(plan['paths']) != set(plan.get('config_hashes', {})):
         reject()
-    command = SHELL + '\n' + PREFLIGHT.replace("printf 'GUKO_KAT_PREFLIGHT_OK\\n'", '')
-    command += '\nfirst=$(discover) || bad\nsum=$(printf "%s\\n" "GUKO_KAT_V1" "$first" "GUKO_KAT_END" | sha256sum); sum=${sum%% *}\n'
+    command = '\nfirst=$(discover) || bad\nsum=$(printf "%s\\n" "GUKO_KAT_V1" "$first" "GUKO_KAT_END" | sha256sum); sum=${sum%% *}\n'
     command += '[ "$sum" = ' + shlex.quote(plan['digest']) + ' ] || bad\n'
-    # JSON bytes from the parsed full snapshot must ALSO remain unchanged.
     for path, digest in plan.get('config_hashes', {}).items():
-        q=shlex.quote(safe_path(path))
-        if not re.fullmatch(r'[0-9a-f]{64}',digest):
+        q = shlex.quote(safe_path(path))
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
             reject()
         command += 'secure '+q+'; sum=$(sha256sum '+q+'); sum=${sum%% *}; [ "$sum" = '+shlex.quote(digest)+' ] || bad\n'
-    command += 'umask 077; work=$(mktemp -d /tmp/guko-kat-install.XXXXXXXX) || bad\ntrap \'rm -rf -- "$work"\' EXIT\ntrap \'exit 130\' HUP INT TERM\n'
-    for name in ('kat.sh','kat_manager.py','kat_config.py'):
-        command += shell_download(source['files'][name], '"$work/'+name+'"')+'\n'
-    args = ['install',kind,'--host',host]
-    if default_port:
-        args += ['--port',str(default_port)]
-    core = source['server']
-    if core['mode'] == 'new':
-        command += shell_download(core['binary'],'"$work/core"')+'\nchmod 700 "$work/core"\n'
-        extra = ' --binary "$work/core" --sha256 '+shlex.quote(core['sha256'])+' --version '+shlex.quote(core['version'].lstrip('v'))
-    elif core['mode'] == 'reuse':
-        # Explicit verified existing binary, never latest/automatic upgrade.
-        extra = ' --binary /usr/local/bin/kat --sha256 '+shlex.quote(core['sha256'])+' --version '+shlex.quote(core['version'])
-    else:
-        reject()
-    # No credential-bearing installer output crosses SSH/history/error logs.
-    invocation = 'python3 "$work/kat_manager.py" '+shlex.join(args)+extra
-    command += 'timeout 15 '+invocation+' --help >"$work/help.log" 2>&1 || { printf "GUKO_KAT_INSTALL_RC:65\\n"; exit 65; }\n'
-    command += 'timeout 1500 '+invocation+' >"$work/install.log" 2>&1\nrc=$?\nprintf "GUKO_KAT_INSTALL_RC:%s\\n" "$rc"\nexit "$rc"\n'
     return command
 
+
+def manage_setup(plan, source):
+    """Self-cleaning probe/install sessions; no persistent executable handoff."""
+    from tool_sources import shell_download, validate_kat_source
+    require_installable(plan)
+    validate_kat_source(source)
+    core = source['server']
+    if plan['core'] is None:
+        if core['mode'] != 'new':
+            reject()
+    elif (core['mode'] != 'reuse' or core['sha256'] != plan['core']['sha256']
+          or core['version'] != plan['core']['version']):
+        reject()
+    command = SHELL + '\n' + PREFLIGHT.replace("printf 'GUKO_KAT_PREFLIGHT_OK\\n'", '') + install_guard(plan)
+    command += 'umask 077; work=$(mktemp -d /tmp/guko-kat-install.XXXXXXXX) || bad\ntrap \'rm -rf -- "$work"\' EXIT\ntrap \'exit 130\' HUP INT TERM\n'
+    if core['mode'] == 'new':
+        command += '[ ! -e /usr/local/bin/kat ] && [ ! -L /usr/local/bin/kat ] || bad\n'
+        command += shell_download(core['checksum'], '"$work/kat-checksum"') + '\n'
+        command += shell_download(core['binary'], '"$work/kat"') + '\n'
+        checksum_line = core['sha256'] + '  kat-' + core['version'].removeprefix('v') + '-linux-amd64'
+        command += 'checksum=$(cat "$work/kat-checksum") || bad\n[ "$checksum" = ' + shlex.quote(checksum_line) + ' ] || bad\n'
+        command += 'chmod 700 "$work/kat" || bad\nbinary="$work/kat"\n'
+    else:
+        command += 'binary=/usr/local/bin/kat\nsecure "$binary"\n'
+    command += 'sum=$(sha256sum "$binary"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(core['sha256']) + ' ] || bad\n'
+    # Bound disk output too, not just SSH stdout. Never transmit stderr/logs.
+    command += '(ulimit -f 16; timeout 15 "$binary" manage capabilities >"$work/capabilities.json" 2>/dev/null) 2>/dev/null || exit 65\n'
+    command += '[ "$(stat -c %s "$work/capabilities.json")" -le ' + str(MAX_CAPABILITIES) + ' ] || exit 65\n'
+    return command
+
+
+def capabilities_command(kind, host, default_port, plan, source):
+    install_arguments(kind, host, default_port)
+    return manage_setup(plan, source) + 'cat "$work/capabilities.json"\n'
+
+
+def install_command(kind, host, default_port, plan, source, capabilities_sha256):
+    """Install only after local capability approval, with final remote race guards.
+
+    Each session owns and removes its temp directory. A missing core is downloaded
+    again from the SAME frozen assets; byte-identical capabilities are required.
+    No retained remote temp binary/session can be substituted between SSH calls.
+    """
+    args = install_arguments(kind, host, default_port)
+    if not isinstance(capabilities_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', capabilities_sha256):
+        reject()
+    command = manage_setup(plan, source)
+    command += 'sum=$(sha256sum "$work/capabilities.json"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(capabilities_sha256) + ' ] || exit 65\n'
+    command += install_guard(plan)
+    if source['server']['mode'] == 'new':
+        command += '[ ! -e /usr/local/bin/kat ] && [ ! -L /usr/local/bin/kat ] || bad\n'
+    command += 'sum=$(sha256sum "$binary"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(source['server']['sha256']) + ' ] || bad\n'
+    args += ['--sha256', source['server']['sha256'], '--yes']
+    # Credentials from the installer never cross SSH/history/error boundaries.
+    command += 'timeout 1500 "$binary" ' + shlex.join(args) + ' >"$work/install.log" 2>&1\nrc=$?\nprintf "GUKO_KAT_INSTALL_RC:%s\\n" "$rc"\nexit "$rc"\n'
+    return command
 
 
 def tls_metadata_command(paths):

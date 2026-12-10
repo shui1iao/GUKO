@@ -132,51 +132,37 @@ class FrozenSourceTest(unittest.TestCase):
             m=t.nexttrace_source('aarch64');self.assertEqual(m['arch'],'arm64');self.assertEqual(asset.call_args.args[1],'nexttrace_linux_arm64')
             with self.assertRaises(t.SourceError):t.nexttrace_source('unsupported')
             self.assertEqual(asset.call_count,1)
-    def manager(self,broken=False):
-        manager=b"VERSION = '0.1.1'\n"+b'\n'.join(x.encode() for x in ('def do_install(self):','def acquire(self):',"'--credential-file'","'--host'","'https://github.com/shui1iao/Kat-Server/releases/download'","'https://api.github.com/repos/shui1iao/Kat-Server/releases/latest'","'复用已安装的 Kat 内核 '"))
-        config=b'# offline config helper\n'
-        wrapper=('KAT_HELPER_MANAGER_SHA256="'+('f'*64 if broken else digest(manager))+'"\nKAT_HELPER_CONFIG_SHA256="'+digest(config)+'"\nexec python3 "$kat_dir/kat_manager.py" "$@"\n').encode()
-        return {'kat.sh':wrapper,'kat_manager.py':manager,'kat_config.py':config}
-    def test_kat_same_commit_refactor_and_reuse_never_queries_server_latest(self):
-        bodies={'kat.sh':b'#!/bin/sh\n# new wrapper implementation',
-                'kat_manager.py':b'# refactored manager without old tokens or VERSION assignment',
-                'kat_config.py':b'# refactored config helper'}
-        calls=[]
-        def fetch(url,*a,**kw):calls.append(url);return bodies[url.rsplit('/',1)[1]],url
-        with patch.object(t,'KAT_MANAGER_COMMIT',SHA),patch.object(t,'KAT_MANAGER_SHA256',{n:digest(b) for n,b in bodies.items()}),patch.object(t,'commit_for',side_effect=AssertionError('Pinned Manager never resolves main')),patch.object(t,'fetch',side_effect=fetch),patch.object(t,'latest_release',side_effect=AssertionError('Existing core may not query/upgrade latest')):
-            m=t.kat_install_source({'version':'99.12.34','sha256':'a'*64})
-            self.assertEqual(m['server']['mode'],'reuse');self.assertIsNone(m['version'])
-            self.assertEqual(set(m['files']),set(bodies))
-        self.assertEqual(len(calls),3);self.assertTrue(all('/'+SHA+'/' in u for u in calls))
-        bodies['kat_manager.py']=b'bad\x00content'
-        with patch.object(t,'KAT_MANAGER_COMMIT',SHA),patch.object(t,'KAT_MANAGER_SHA256',{n:digest(b) for n,b in bodies.items()}),patch.object(t,'fetch',side_effect=fetch):
-            with self.assertRaises(t.SourceError):t.kat_install_source({'version':'99.12.34','sha256':'a'*64})
+    def test_kat_existing_core_does_not_query_or_download_anything(self):
+        with patch.object(t, 'fetch', side_effect=AssertionError('No network for existing core')), patch.object(t, 'latest_release', side_effect=AssertionError('No upgrade')):
+            meta = t.kat_install_source({'version': '99.12.34', 'sha256': 'a'*64})
+        self.assertEqual(meta['repository'], 'shui1iao/Kat-Server')
+        self.assertEqual(meta['server']['mode'], 'reuse')
+        self.assertNotIn('binary', meta['server'])
+        self.assertEqual(meta['version'], '99.12.34')
+        for core in ({'version': '0.8.4', 'sha256': ''}, {'version': 'unknown', 'sha256': 'a'*64}):
+            with self.assertRaises(t.SourceError): t.kat_install_source(core)
 
-    def test_kat_new_core_future_same_asset_protocol_freezes_binary_checksum(self):
-        bodies=self.manager();binary=b'OFFLINE core';asset='kat-99.12.34-linux-amd64'
-        release={'version':'v99.12.34','commit':SHA,'repository':'shui1iao/Kat-Server','assets':[]}
-        def fetch(url,*a,**kw):return bodies[url.rsplit('/',1)[1]],url
-        def download(r,name,limit):return ((digest(binary)+'  '+asset).encode(),{'sha256':'b'*64}) if name.endswith('.sha256') else (binary,{'sha256':digest(binary),'url':'https://github.com/shui1iao/Kat-Server/releases/download/v99.12.34/'+asset})
-        with patch.object(t,'KAT_MANAGER_COMMIT',SHA),patch.object(t,'KAT_MANAGER_SHA256',{n:digest(b) for n,b in bodies.items()}),patch.object(t,'fetch',side_effect=fetch),patch.object(t,'latest_release',return_value=release),patch.object(t,'release_asset',side_effect=download):m=t.kat_install_source()
-        self.assertEqual(m['server']['sha256'],digest(binary));self.assertEqual(m['server']['version'],'v99.12.34')
-        release['version']='invalid-CLI-version'
-        with patch.object(t,'KAT_MANAGER_COMMIT',SHA),patch.object(t,'KAT_MANAGER_SHA256',{n:digest(b) for n,b in bodies.items()}),patch.object(t,'fetch',side_effect=fetch),patch.object(t,'latest_release',return_value=release):
-            with self.assertRaises(t.SourceError):t.kat_install_source()
-    def test_kat_empty_or_partial_pins_refuse_without_network(self):
-        good = {n: 'c'*64 for n in ('kat.sh', 'kat_manager.py', 'kat_config.py')}
-        for commit, hashes in (('', good), (None, good), ('main', good), (SHA, {}),
-                               (SHA, dict(good, **{'kat.sh': ''}))):
-            with self.subTest(commit=commit), patch.object(t, 'KAT_MANAGER_COMMIT', commit), patch.object(t, 'KAT_MANAGER_SHA256', hashes), patch.object(t, 'fetch', side_effect=AssertionError('No download before complete pins')), patch.object(t, 'commit_for', side_effect=AssertionError('No main fallback')):
-                with self.assertRaisesRegex(t.SourceError, '新版尚未发布'):
-                    t.kat_install_source()
+    def test_kat_official_latest_same_release_binary_and_checksum_no_version_gate(self):
+        for version in ('0.8.4', '0.9.0', '99.12.34'):
+            asset = 'kat-' + version + '-linux-amd64'; binary = b'OFFLINE core'
+            h = OfficialHTTP(repo='shui1iao/Kat-Server', tag='v' + version,
+                             payloads={asset: binary, asset + '.sha256': (digest(binary) + '  ' + asset + '\n').encode()})
+            with self.subTest(version=version), patch.object(t, 'fetch', side_effect=h.fetch):
+                meta = t.kat_install_source()
+            self.assertEqual(meta['server']['sha256'], digest(binary))
+            self.assertEqual(meta['server']['mode'], 'new')
+            self.assertEqual(meta['server']['version'], 'v' + version)
+            self.assertTrue(meta['server']['checksum']['url'].endswith(asset + '.sha256'))
+            self.assertTrue(any(u.endswith('/releases/latest') for u in h.calls))
 
-    def test_kat_every_component_hash_is_verified_against_fixed_pin(self):
-        bodies = self.manager()
-        pins = {n: digest(b) for n, b in bodies.items()}
-        for corrupt in pins:
-            def fetch(url, *args, **kwargs):
-                name = url.rsplit('/', 1)[1]
-                return bodies[name] + (b'\n# tampered' if name == corrupt else b''), url
-            with self.subTest(component=corrupt), patch.object(t, 'KAT_MANAGER_COMMIT', SHA), patch.object(t, 'KAT_MANAGER_SHA256', pins), patch.object(t, 'fetch', side_effect=fetch), patch.object(t, 'latest_release', side_effect=AssertionError('No core download on mismatch')):
-                with self.assertRaisesRegex(t.SourceError, 'SHA256'):
-                    t.kat_install_source()
+    def test_kat_checksum_mismatch_and_foreign_source_refuse(self):
+        asset = 'kat-0.9.0-linux-amd64'
+        h = OfficialHTTP(repo='shui1iao/Kat-Server', tag='v0.9.0',
+                         payloads={asset: b'OFFLINE core', asset + '.sha256': ('f'*64 + '  ' + asset).encode()})
+        with patch.object(t, 'fetch', side_effect=h.fetch), self.assertRaisesRegex(t.SourceError, 'binary/SHA'):
+            t.kat_install_source()
+        from test_kat_proxy import new_source
+        for field in ('binary', 'checksum'):
+            meta = new_source(); meta['server'][field]['url'] = 'https://github.com/other/repo/releases/download/v0.9.0/kat'
+            with self.assertRaises(t.SourceError): t.validate_kat_source(meta)
+        with self.assertRaises(t.SourceError): t.validate_kat_source({})

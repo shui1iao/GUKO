@@ -12,7 +12,7 @@ SS/AnyTLS已改为Kat，一个入口读全部受支持实例；Snell仍走原固
 
 主入口/旧ensure或install回调只读。完整确认所选协议不存在后另发明确安装确认；绑定用户/chat/服务器/协议，10分钟单次有效，旧/伪造确认拒绝。点确认后重新完整发现、前置检查及同任务身份冻结，下载前再次guard/hash；竞态发现已有节点只读或停止，不覆盖。
 
-仅新装时冻结官方Kat-Manager main准确commit的kat.sh/kat_manager.py/kat_config.py并校wrapper pins，CLI为install ss|anytls --host ...，非旧stdin菜单。已有合法共享core只复用；无core才冻结Kat-Server正式latest binary/SHA。缺root/Linux amd64/systemd/Python3/curl等前置停止，不装依赖、不update已有内核。安装后不用文本猜成功，重新只读采集真实unit/config和内核身份；失败不自动升级/重试。Manager仅建标准单协议节点，不接管自定义第二实例。
+仅确认新装时调用Kat-Server ≥0.9.0内置 `kat manage install ss|anytls --host … [--port …] --sha256 … --yes`；按真实 `kat manage capabilities` 的manage_api/kinds/动作/布局/所用install_flags放行，不以版本门禁。已有合法共享core绝不下载或升级；无core才冻结Kat-Server正式latest binary/同源.sha256，远端核hash后探测能力。latest仍为无manage的0.8.4时安全拒绝。缺root/Linux amd64/systemd/curl等前置停止，不装依赖，远端不需要Python3。旧布局安装前须手动 `kat manage migrate`（需要Kat ≥0.9.0）。安装后重新只读采集真实unit/config/内核身份，核对唯一新kind或kind-2入站及其它入站/全局配置/已有标记不变；失败不自动升级/重试。
 
 ## 源码回归契约（发行时离线运行）
 

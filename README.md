@@ -451,7 +451,7 @@ make check
 - NextTrace：每任务官方正式latest，按支持架构选发行资产，任务临时程序+PTY；不复用PATH旧版，不写/usr/local/bin。
 - IPQ/NQ：每次读取当前官方入口并确认其真实仓库/commit同内容，随后只执行该commit/hash。真实来源是xykt/IPQuality及LloydAsp/NodeQuality；NQ内部BenchOS/NextTrace/GB5等跟上游，不修改。
 - GB5：仅官方legacy页面明确列出的5系列Linux包；页面403/无可确认链接则明确停止，不复用5.5.1、不迁6、不扫描猜测CDN版本。原GB5名称、评分/CSV/临时低内存swap产品保持。
-- Kat SS/AnyTLS：每协议一个入口，读取全部受支持Kat实例；只读完整确认所选协议未安装后另给限时、用户/chat/服务器/协议绑定的一次性安装确认。旧ensure/install按钮不构成确认。新装仅用集中固定的Kat-Manager v0.2.0 commit及三组件SHA256（不拉main；pin未填时安全拒绝），已有共享内核只复用，无内核才冻结Kat-Server正式latest资产/hash。缺root/Linux amd64/systemd/Python3/下载工具即停止，不自动装依赖或升级已有内核。Snell维持原独立Manager渠道与行为。VLESS新任务/底层能力删除，旧回调明确失效，历史与远端既有VLESS原样保。
+- Kat SS/AnyTLS：每协议一个入口，读取全部受支持Kat实例；只读完整确认所选协议未安装后另给限时、用户/chat/服务器/协议绑定的一次性安装确认。旧ensure/install按钮不构成确认。新装调用Kat-Server ≥0.9.0内置 `kat manage`，按实际capabilities而非版本门禁校验；已有共享内核只复用，无内核才冻结Kat-Server正式latest binary及同源.sha256。远端不需要Python3；缺root/Linux amd64/systemd/下载工具即停止，不自动装依赖或升级已有内核。Snell维持原独立Manager渠道与行为。VLESS新任务/底层能力删除，旧回调明确失效，历史与远端既有VLESS原样保。
 - BGP/IPPure/renderer及系统依赖随GUKO维护，不热替换、不自动升级节点。无后台更新器。
 - 当前官方元数据/内容不可得、坏hash、缺必要资产/CLI对应源码或不兼容都停止。历史重发只用原报告/图片及原来源证据；没有证据的旧历史不伪造最新版。
 - 正式完整对应源为同一Release的guko-v0.7.9-source.zip及SHA256SUMS；不以旧公共tag或local归档冒充。许可见NOTICE-STREAM.md。
@@ -466,11 +466,11 @@ SS2022读取ss.key、2017读取ss.password；SS/AnyTLS每inbound单身份，非�
 
 输出仅称“Kat实例配置文件中的节点信息，未验证连接/当前生效凭据”；磁盘文件不冒充已reload的内存配置。inactive/failed仍是已安装，不自动启动。Kat有效且旧SSRust/AnyTLSGo inactive/disabled遗留时只读Kat；旧backend活跃、仅旧痕迹或归属不明则拒绝，不回退旧配置。
 
-新布局以name恰好为ss/anytls判断受管入站是否已安装（inactive/failed也算）；附加入站照常导出，但不替代受管入站。存在任何旧布局Kat单元时不发起安装，提示先在机器上执行 `bash kat.sh migrate`，GUKO不执行迁移。
+新布局以name恰好为ss/anytls判断受管入站是否已安装（inactive/failed也算）；附加入站照常导出，但不替代受管入站。存在任何旧布局Kat单元时不发起安装，提示先在机器上执行 `kat manage migrate`（需要 Kat ≥0.9.0），GUKO不执行迁移。
 
-确认安装后再次完整发现，下载前还核身份/hash；只调用固定Manager的 `install ss|anytls`。新布局仅追加缺失受管入站并热重载；无kat.service时Manager才创建服务并启动。安装输出不回传凭据日志；结束后重新只读采集真实unit/config/内核身份，确认新受管入站出现，原有全部入站、顶层全局配置和已有TLS/SNI标记未改变；不能仅靠成功文字报成功，失败不自动重试、升级或接管自定义第二实例。
+确认安装后再次完整发现，下载前还核身份/hash；只调用内核内置 `kat manage install ss|anytls --host … [--port …] --sha256 … --yes`。新布局仅追加缺失受管入站并热重载；无kat.service时才创建服务并启动。安装输出不回传凭据日志；结束后重新只读采集真实unit/config/内核身份，确认唯一新入站出现（接受ss/anytls或自动命名的ss-2/anytls-2），原有全部入站、顶层全局配置和已有TLS/SNI标记未改变；不能仅靠成功文字报成功，失败不自动重试、升级或接管自定义第二实例。
 
-Manager v0.2.0定版后，由维护者在 `tool_sources.py` 一起填写 `KAT_MANAGER_COMMIT`（40位小写hex）和 `KAT_MANAGER_SHA256` 的kat.sh/kat_manager.py/kat_config.py三个64位SHA256。当前留空，因此安装入口提示「Kat-Manager 新版尚未发布」，不会下载main；查看不受影响。三个文件在GUKO下载时及远端执行前分别核hash。`tests/test_tool_sources.py` 覆盖空/部分pin、固定commit和逐文件hash不符拒绝；`tests/test_kat_task.py` 验证未发布时不进入安装前置检查/下载。
+新装依赖 Kat-Server ≥0.9.0 的内置管理功能，但不以版本号放行：执行 `kat manage capabilities`，严格校验有界单行JSON、manage_api=1、布局、install动作、所选协议及实际使用的install_flags（包括--yes）。已有 `/usr/local/bin/kat` 时完全不下载、不升级；不支持时提示「该机 Kat 内核不支持内置管理，请先升级内核（kat manage update 或手动升级到 ≥0.9.0）」。无内核才解析官方正式latest，冻结同发行binary/.sha256并在远端校验后探测能力；latest仍为不含manage的0.8.4时安全拒绝，不退旧安装渠道、不apt安装依赖。capabilities由GUKO本地解析，远端不需要Python/jq。探测和安装各使用自动清理的临时目录；新内核安装阶段会再次下载同一冻结资产并校验相同capabilities字节摘要，避免跨SSH保留可执行文件。`tests/test_kat_*.py` / `tests/test_tool_sources.py` 覆盖能力缺失/坏JSON/超限、已有旧内核拒绝、同源SHA256、脚本无Python依赖、确认及竞态保护。
 
 本次本地验证仅离线回归（已有镜像隔离运行）；不构建/发布镜像，不运行真实流媒体扫描/测速跑分/代理安装或TG测试。公开发布不自动切换运营实例。
 

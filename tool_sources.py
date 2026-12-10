@@ -338,67 +338,38 @@ def valid_core_version(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) is not None
 
 
-# Fill these FOUR values together from the finalized Kat-Manager v0.2.0 commit.
-# Empty/invalid pins disable installation; NEVER resolve main or a moving tag.
-KAT_MANAGER_COMMIT = 'd015af72ca48afdd23f5f656a177358bcee816e7'
-KAT_MANAGER_SHA256 = {'kat.sh': '69f79b338e8603bef37c5ee9ee483792aeef3531b6caaaacf890fa9dd3981da2',
-                      'kat_manager.py': '5a3134a209b3de8b89ed0854634a511e6c68999b794759ccc0c56f6b8a6c635a',
-                      'kat_config.py': 'b4800db900139d4a0cd62ac715f9c3403a699ce19999438459295f3c65ac4653'}
-
-
-def kat_manager_pin():
-    if (not isinstance(KAT_MANAGER_COMMIT, str) or not re.fullmatch(r'[0-9a-f]{40}', KAT_MANAGER_COMMIT)
-            or set(KAT_MANAGER_SHA256) != {'kat.sh', 'kat_manager.py', 'kat_config.py'}
-            or any(not isinstance(v, str) or not re.fullmatch(HEX, v) for v in KAT_MANAGER_SHA256.values())):
-        raise SourceError('Kat-Manager 新版尚未发布或固定pin未完整填写，已拒绝安装。')
-    return KAT_MANAGER_COMMIT, dict(KAT_MANAGER_SHA256)
-
-
 def validate_kat_source(source):
-    commit, hashes = kat_manager_pin()
-    base = 'https://raw.githubusercontent.com/shui1iao/Kat-Manager/' + commit + '/'
-    if (source.get('commit') != commit or set(source.get('files', {})) != set(hashes)
-            or any(source['files'][name].get('url') != base + name
-                   or source['files'][name].get('sha256') != digest for name, digest in hashes.items())):
-        raise SourceError('Kat-Manager组件与固定pin不一致，已停止。')
+    """Only official frozen release assets, or the exact existing core identity."""
+    try:
+        core = source['server']
+        if source['repository'] != 'shui1iao/Kat-Server' or not re.fullmatch(HEX, core['sha256']):
+            raise ValueError()
+        if not valid_core_version(core['version'].removeprefix('v')):
+            raise ValueError()
+        if core['mode'] == 'new':
+            asset = 'kat-' + core['version'].removeprefix('v') + '-linux-amd64'
+            base = 'https://github.com/shui1iao/Kat-Server/releases/download/' + core['version'] + '/'
+            if (core['binary']['url'] != base + asset or core['checksum']['url'] != base + asset + '.sha256'
+                    or core['binary']['sha256'] != core['sha256']
+                    or not re.fullmatch(HEX, core['checksum']['sha256'])):
+                raise ValueError()
+        elif core['mode'] != 'reuse' or 'binary' in core or 'checksum' in core:
+            raise ValueError()
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise SourceError('Kat-Server来源或内核身份不可靠，已停止；不接管或升级。') from None
 
 
 def kat_install_source(existing_core=None):
-    """Only the finalized, explicitly pinned Manager; never upgrade a core."""
-    commit, hashes = kat_manager_pin()
-    repo = 'shui1iao/Kat-Manager'
-    base = 'https://raw.githubusercontent.com/' + repo + '/' + commit
-    files, bodies = {}, {}
-    for name in ('kat.sh', 'kat_manager.py', 'kat_config.py'):
-        body, _ = fetch(base + '/' + name, 1024 * 1024)
-        if hashlib.sha256(body).hexdigest() != hashes[name]:
-            raise SourceError('Kat-Manager组件SHA256与固定pin不一致，已停止。')
-        try:
-            text = body.decode('utf-8')
-        except UnicodeError:
-            raise SourceError('Kat-Manager组件编码不兼容，已停止。') from None
-        if '\x00' in text:
-            raise SourceError('Kat-Manager组件内容不兼容，已停止。')
-        bodies[name] = text
-        files[name] = {'url': base + '/' + name, 'sha256': hashes[name],
-                       'download_cache': False, 'integrity': 'official HTTPS pinned commit and SHA256; content identity, not signature'}
-    # Files are frozen at ONE authoritative commit, each hash verified on the
-    # target. Implementation tokens/helper variable spelling are not an API.
-    # Required install flags are checked by the actual manager --help parser
-    # in the owned directory before the mutating invocation, never guessed.
-    match = re.search(r"(?m)^VERSION\s*=\s*['\"]([^'\"]+)['\"]", bodies['kat_manager.py'])
-    version = match[1] if match else None  # optional display metadata only
-    meta = {'repository': repo, 'version': version, 'commit': commit, 'files': files,
-            'resolved_at': datetime.now(timezone.utc).isoformat(), 'download_cache': False,
-            'source_offer': 'https://github.com/' + repo + '/tree/' + commit}
+    """Reuse without network I/O; only a missing core resolves official latest."""
+    repo = 'shui1iao/Kat-Server'
     if existing_core is not None:
         if not valid_core_version(existing_core.get('version')) or not re.fullmatch(HEX, str(existing_core.get('sha256'))):
             raise SourceError('已有共享Kat内核身份不可靠，已停止；不接管或升级。')
-        meta['server'] = {'mode':'reuse', 'version':existing_core['version'],
-                          'sha256':existing_core['sha256'], 'version_evidence':'existing validated kernel record and binary hash',
-                          'source_offer':'https://github.com/shui1iao/Kat-Server/tree/v'+existing_core['version']}
+        server = {'mode': 'reuse', 'version': existing_core['version'],
+                  'sha256': existing_core['sha256'], 'version_evidence': 'existing validated kernel record and binary hash',
+                  'source_offer': 'https://github.com/' + repo + '/tree/v' + existing_core['version']}
     else:
-        release = latest_release('shui1iao/Kat-Server')
+        release = latest_release(repo)
         if not valid_core_version(release['version'].removeprefix('v')):
             raise SourceError('Kat-Server版本标识无法安全传给现有CLI，已停止；不回退。')
         asset = 'kat-' + release['version'].removeprefix('v') + '-linux-amd64'
@@ -408,5 +379,8 @@ def kat_install_source(existing_core=None):
             raise SourceError('Kat-Server同发行binary/SHA不一致，已停止。')
         server = identity(release)
         server.update(mode='new', binary=binary_id, checksum=sums_id, sha256=binary_id['sha256'])
-        meta['server'] = server
+    meta = {'repository': repo, 'version': server['version'], 'commit': server.get('commit'),
+            'server': server, 'resolved_at': datetime.now(timezone.utc).isoformat(),
+            'source_offer': server['source_offer'], 'download_cache': False}
+    validate_kat_source(meta)
     return meta

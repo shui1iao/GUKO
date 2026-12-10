@@ -65,8 +65,8 @@ SCRIPT_SOURCES = {
     'ipq': ('IPQuality / Check.Place', 'https://github.com/xykt/IPQuality'),
     'nq': ('NodeQuality / Check.Place', 'https://github.com/LloydAsp/NodeQuality'),
     'tcpq': ('TcpQuality', 'https://github.com/ibsgss/TcpQuality'),
-    'ss': ('Kat-Manager', 'https://github.com/shui1iao/Kat-Manager'),
-    'anytls': ('Kat-Manager', 'https://github.com/shui1iao/Kat-Manager'),
+    'ss': ('Kat-Server', 'https://github.com/shui1iao/Kat-Server'),
+    'anytls': ('Kat-Server', 'https://github.com/shui1iao/Kat-Server'),
     'snell': ('Snell-Manager', 'https://github.com/shui1iao/Snell-Manager'),
 }
 PROXY_TOOLS = {
@@ -814,7 +814,7 @@ def _script_command_text(kind, **kwargs):
             return 'GUKO 只读配置：直接解析目标服务器现有文件，不调用管理脚本、不写配置。'
         arg = tool['install_arg']
         if kind in kat_proxy.KINDS:
-            return 'Kat只读发现全部实例；仅另行明确确认新安装时调用同commit Kat-Manager install ' + kind
+            return 'Kat只读发现全部实例；仅另行明确确认新安装时调用 Kat-Server 内置 kat manage install ' + kind
         return f"原管理脚本（仅未安装时调用；已有节点只读）：\nbash <(curl -Ls {tool['script_url']}) {arg}"
     if kind == 'nq':
         selected = kwargs.get('selected')
@@ -3197,10 +3197,9 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
         if authorized:
             kat_proxy.require_installable(plan)
         if not kat_proxy.is_installed(kind, plan, nodes) and authorized:
-            tool_sources.kat_manager_pin()  # Fail before preflight/downloads if unpublished.
             code, answer = await kat_transport(s, kat_proxy.preflight_command(), limit=4096)
             if code != 0 or answer.strip() != 'GUKO_KAT_PREFLIGHT_OK':
-                kat_proxy.reject('Kat新装缺前置条件：需要root/Linux amd64/systemd/Python3及已有下载工具；未安装依赖或变更服务')
+                kat_proxy.reject('Kat新装缺前置条件：需要root/Linux amd64/systemd及已有下载工具；未安装依赖或变更服务')
             source = await resolve_tool(jid, tool_sources.kat_install_source, plan['core'])
             # Re-discover AFTER source resolution; changed authority/JSON stops.
             fresh_plan, fresh_nodes = await read_kat_snapshot(s, kind)
@@ -3212,7 +3211,12 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
                 if fresh_plan['digest'] != plan['digest'] or fresh_plan['config_hashes'] != plan['config_hashes']:
                     kat_proxy.reject('Kat发现信息变化，安装已停止；请重新检查后确认')
                 default_port = os.environ.get('GUKO_'+kind.upper()+'_DEFAULT_PORT', '').strip()
-                command = kat_proxy.install_command(kind, s.get('host'), default_port, fresh_plan, source)
+                probe = kat_proxy.capabilities_command(kind, s.get('host'), default_port, fresh_plan, source)
+                code, answer = await kat_transport(s, probe, timeout=420, limit=kat_proxy.MAX_CAPABILITIES)
+                if code != 0:
+                    kat_proxy.reject(kat_proxy.MANAGE_REQUIRED if fresh_plan['core'] else kat_proxy.MANAGE_UNSUPPORTED)
+                capability_hash = kat_proxy.validate_capabilities(answer, kind, s.get('host'), default_port, existing=fresh_plan['core'] is not None)
+                command = kat_proxy.install_command(kind, s.get('host'), default_port, fresh_plan, source, capability_hash)
                 installation_attempted = True
                 job['tool_source']['installation_attempted'] = True
                 code, answer = await kat_transport(s, command, timeout=1600, limit=4096)
@@ -3241,7 +3245,6 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
             await bot.send_message(chat_id, output)
             try:
                 kat_proxy.require_installable(plan)
-                tool_sources.kat_manager_pin()
             except (kat_proxy.KatError, tool_sources.SourceError) as exc:
                 job['log'] += '\n' + str(exc)
                 await bot.send_message(chat_id, str(exc))
@@ -3271,7 +3274,6 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
         if not installation_attempted and not kat_proxy.is_installed(kind, plan, nodes):
             try:
                 kat_proxy.require_installable(plan)
-                tool_sources.kat_manager_pin()
             except (kat_proxy.KatError, tool_sources.SourceError) as exc:
                 await bot.send_message(chat_id, str(exc))
             else:

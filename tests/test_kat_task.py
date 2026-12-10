@@ -14,7 +14,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock,patch
-from test_kat_proxy import fixture,consolidated_fixture,named_inbound,manager_pins,frame,encode,k,ROOT
+from test_kat_proxy import fixture,consolidated_fixture,named_inbound,capabilities,reuse_source,new_source,frame,encode,k,ROOT
 os.environ.setdefault('BOT_TOKEN','123456:test-token');os.environ.setdefault('ALLOWED_USERS','1')
 spec=importlib.util.spec_from_file_location('kat_task_actual_bot',ROOT/'telegram-bot/bot.py')
 bot=importlib.util.module_from_spec(spec);spec.loader.exec_module(bot)
@@ -27,10 +27,17 @@ def absent(kind='ss'):
     other='anytls' if kind=='ss' else 'ss';plan,packet,_=consolidated_fixture([named_inbound(other)])
     return plan,k.parse_nodes(kind,plan,frame(packet))
 
+def clean():
+    plan, _, _ = consolidated_fixture()
+    records = {key: value for key, value in plan['records'].items()
+               if key[0] in ('binary', 'kernel', 'legacy', 'legacy_trace')}
+    records['binary', 'kat'] = records['kernel', 'kat'] = b'absent'
+    plan = k.discovery(frame(records))
+    return plan, k.parse_nodes('ss', plan, frame(records))
+
+
 def source():
-    return {'repository':'shui1iao/Kat-Manager','commit':'b'*40,'version':'0.2.0',
-            'files':{n:{'url':'https://raw.githubusercontent.com/shui1iao/Kat-Manager/'+'b'*40+'/'+n,'sha256':'c'*64} for n in ('kat.sh','kat_manager.py','kat_config.py')},
-            'server':{'mode':'reuse','version':'0.7.1','sha256':'a'*64}}
+    return reuse_source()
 
 class KatTaskTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -39,7 +46,6 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.dict(bot.JOBS,{'job':{}},clear=True))
         self.stack.enter_context(patch.dict(bot.KAT_INSTALL_CONFIRMATIONS,{},clear=True))
         self.stack.enter_context(patch.object(bot,'finish_job'))
-        self.stack.enter_context(manager_pins())
         self.stack.enter_context(patch.object(bot,'kind_result_dir',return_value=Path(self.temp.name)))
     async def asyncTearDown(self):self.stack.close();self.temp.cleanup()
     async def ticket(self,kind='ss'):
@@ -88,9 +94,9 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         for answer,rc in [('success private-password',0),('GUKO_KAT_INSTALL_RC:1\n',1),('GUKO_KAT_INSTALL_RC:0\n',0)]:
             bot.KAT_INSTALL_CONFIRMATIONS.clear();token=await self.ticket();bot.JOBS['job']={}
             async def resolve(jid,*args):bot.JOBS[jid]['tool_source']=source();return bot.JOBS[jid]['tool_source']
-            with patch.object(bot,'read_kat_snapshot',AsyncMock(side_effect=[absent(),absent(),state('ss')])) as read,patch.object(bot,'kat_transport',AsyncMock(side_effect=[(0,'GUKO_KAT_PREFLIGHT_OK'),(rc,answer)])) as remote,patch.object(bot,'resolve_tool',side_effect=resolve):
+            with patch.object(bot,'read_kat_snapshot',AsyncMock(side_effect=[absent(),absent(),state('ss')])) as read,patch.object(bot,'kat_transport',AsyncMock(side_effect=[(0,'GUKO_KAT_PREFLIGHT_OK'),(0,capabilities()),(rc,answer)])) as remote,patch.object(bot,'resolve_tool',side_effect=resolve):
                 await bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token)
-            self.assertEqual(read.await_count,3);self.assertEqual(remote.await_count,2)
+            self.assertEqual(read.await_count,3);self.assertEqual(remote.await_count,3)
             self.assertEqual(bot.JOBS['job']['status'],'done' if answer=='GUKO_KAT_INSTALL_RC:0\n' else 'failed')
             self.assertNotIn('private-password',bot.JOBS['job']['log'])
     async def test_vless_stale_callbacks_do_not_find_server_launch_or_ssh(self):
@@ -114,20 +120,86 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=old)), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
             await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'view', 11, None)
         self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
-        self.assertIn('bash kat.sh migrate', bot.JOBS['job']['log'])
+        self.assertIn('kat manage migrate', bot.JOBS['job']['log'])
         token = await self.ticket()
         with patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=old)), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
             await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
         remote.assert_not_awaited(); resolve.assert_not_awaited()
-        self.assertIn('bash kat.sh migrate', bot.JOBS['job']['log'])
+        self.assertIn('kat manage migrate', bot.JOBS['job']['log'])
 
-    async def test_unpublished_pin_refuses_before_preflight_or_source_resolution(self):
+    async def test_existing_old_kernel_refuses_capabilities_without_download_or_install(self):
         token = await self.ticket()
-        with patch.object(bot.tool_sources, 'KAT_MANAGER_COMMIT', ''), patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=absent())), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
+        prior = absent(); prior[0]['core']['version'] = '0.8.4'
+        async def resolve(jid, resolver, core):
+            bot.JOBS[jid]['tool_source'] = bot.tool_sources.kat_install_source(core)
+            return bot.JOBS[jid]['tool_source']
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior)])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot.tool_sources, 'fetch', side_effect=AssertionError('Existing core must not download')), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (1, 'unknown command manage: private-data')])) as remote:
             await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
-        remote.assert_not_awaited(); resolve.assert_not_awaited()
-        self.assertIn('新版尚未发布', bot.JOBS['job']['log'])
+        self.assertEqual(remote.await_count, 2)
+        self.assertNotIn('curl -', remote.await_args_list[1].args[1])
+        self.assertNotIn('private-data', bot.JOBS['job']['log'])
+        self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_REQUIRED)
         self.assertEqual(bot.JOBS['job']['status'], 'failed')
+
+    async def test_latest_084_without_manage_refuses_safely_after_download_probe(self):
+        token = await self.ticket(); meta = new_source(version='0.8.4')
+        async def resolve(jid, *args):
+            bot.JOBS[jid]['tool_source'] = meta; return meta
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[clean(), clean()])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (1, 'unknown command: manage private-data')])) as remote:
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
+        self.assertEqual(remote.await_count, 2)
+        probe = remote.await_args_list[1].args[1]
+        self.assertIn('kat-0.8.4-linux-amd64.sha256', probe)
+        self.assertIn('sha256sum -c -', probe)
+        self.assertIn('"$binary" manage capabilities', probe)
+        self.assertNotIn('manage install', probe)
+        self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_UNSUPPORTED)
+        self.assertEqual(bot.JOBS['job']['status'], 'failed')
+
+    async def test_missing_core_uses_frozen_download_and_capability_approved_install(self):
+        token = await self.ticket(); meta = new_source()
+        # A clean-host installer adds just the selected inbound.
+        plan, packet, _ = consolidated_fixture([named_inbound('ss')])
+        post = plan, k.parse_nodes('ss', plan, frame(packet))
+        post[0]['core'].update(version='0.9.0', sha256=meta['server']['sha256'])
+        async def resolve(jid, resolver, core):
+            self.assertIsNone(core)
+            bot.JOBS[jid]['tool_source'] = meta; return meta
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[clean(), clean(), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, capabilities()), (0, 'GUKO_KAT_INSTALL_RC:0\n')])) as remote:
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
+        self.assertEqual(remote.await_count, 3)
+        install = remote.await_args_list[2].args[1]
+        self.assertIn('kat-0.9.0-linux-amd64.sha256', install)
+        self.assertIn('manage install ss --host example.invalid --sha256 ' + meta['server']['sha256'] + ' --yes', install)
+        self.assertNotIn('python3', install)
+        self.assertEqual(bot.JOBS['job']['status'], 'done')
+
+    async def test_malformed_or_incompatible_capabilities_never_reach_install(self):
+        for answer in ('bad JSON private-data', capabilities(manage_api=2), capabilities(install_flags=['--host']), 'x' * (k.MAX_CAPABILITIES + 1)):
+            bot.KAT_INSTALL_CONFIRMATIONS.clear(); token = await self.ticket()
+            async def resolve(jid, *args):
+                bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
+            with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[absent(), absent()])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, answer)])) as remote, patch.object(k, 'install_command', side_effect=AssertionError('No install before valid capabilities')):
+                await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
+            self.assertEqual(remote.await_count, 2)
+            self.assertEqual(bot.JOBS['job']['status'], 'failed')
+            self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_REQUIRED)
+
+    async def test_auto_named_kind_2_readback_is_accepted_without_new_install_offer(self):
+        for kind in k.KINDS:
+            bot.KAT_INSTALL_CONFIRMATIONS.clear(); token = await self.ticket(kind)
+            other = 'ss' if kind == 'anytls' else 'anytls'
+            before, packet, _ = consolidated_fixture([named_inbound(other)])
+            prior = before, k.parse_nodes(kind, before, frame(packet))
+            after, packet, _ = consolidated_fixture([named_inbound(other), named_inbound(kind, kind + '-2')])
+            post = after, k.parse_nodes(kind, after, frame(packet))
+            async def resolve(jid, *args):
+                bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
+            with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, capabilities()), (0, 'GUKO_KAT_INSTALL_RC:0\n')])):
+                await bot.run_kat_task(self.api, 7, SERVER, 'job', kind, 'kat-confirmed', 11, token)
+            self.assertEqual(bot.JOBS['job']['status'], 'done')
+            self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
+            self.assertIn(kind + '-2', bot.JOBS['job']['log'])
 
     async def test_additional_nodes_do_not_hide_missing_managed_name(self):
         plan, packet, _ = consolidated_fixture([named_inbound('ss', 'ss-extra')])
@@ -150,10 +222,10 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
                 post = after, k.parse_nodes(kind, after, frame(packet))
                 async def resolve(jid, *args):
                     bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
-                with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, 'GUKO_KAT_INSTALL_RC:0\n')])) as remote:
+                with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, capabilities()), (0, 'GUKO_KAT_INSTALL_RC:0\n')])) as remote:
                     await bot.run_kat_task(self.api, 7, SERVER, 'job', kind, 'kat-confirmed', 11, token)
                 self.assertEqual(bot.JOBS['job']['status'], 'done')
-                self.assertIn('install ' + kind, remote.await_args_list[1].args[1])
+                self.assertIn('install ' + kind, remote.await_args_list[2].args[1])
                 self.assertEqual(len(bot.JOBS['job']['proxy_snapshot']['instances']), 2)
 
     async def test_post_install_rejects_changes_to_other_inbounds(self):
@@ -164,7 +236,7 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         post = after, k.parse_nodes('ss', after, frame(packet))
         async def resolve(jid, *args):
             bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
-        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[absent(), absent(), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, 'GUKO_KAT_INSTALL_RC:0\n')])):
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[absent(), absent(), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, capabilities()), (0, 'GUKO_KAT_INSTALL_RC:0\n')])):
             await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
         self.assertEqual(bot.JOBS['job']['status'], 'failed')
         self.assertIn('其它Kat入站', bot.JOBS['job']['log'])
@@ -177,12 +249,12 @@ class KatSentinelShellTest(unittest.TestCase):
         # Only replace the discovery source with a bounded sentinel; execute the
         # real generated final compare before real shell_download instructions.
         shell="bad(){ exit 23; }; discover(){ printf 'changed\\n'; }; curl(){ echo DOWNLOAD-MUST-NOT-RUN; exit 90; };"
-        with manager_pins(),patch.object(k,'SHELL',shell),patch.object(k,'PREFLIGHT',''):
-            cmd=k.install_command('ss','example.invalid','443',p,source())
+        with patch.object(k,'SHELL',shell),patch.object(k,'PREFLIGHT',''):
+            cmd=k.install_command('ss','example.invalid','443',p,source(), 'c'*64)
         result=subprocess.run(['sh','-c',cmd],capture_output=True,text=True)
         self.assertEqual(result.returncode,23);self.assertNotIn('DOWNLOAD',result.stdout)
-    def test_missing_python_preflight_never_bootstraps(self):
-        shell='bad(){ exit 23; }; command(){ [ "$2" != python3 ]; };'
+    def test_missing_curl_preflight_never_bootstraps(self):
+        shell='bad(){ exit 23; }; command(){ [ "$2" != curl ]; };'
         with patch.object(k,'SHELL',shell):cmd=k.preflight_command()
         result=subprocess.run(['sh','-c',cmd],capture_output=True,text=True)
         self.assertEqual(result.returncode,23);self.assertNotIn('PREFLIGHT_OK',result.stdout)

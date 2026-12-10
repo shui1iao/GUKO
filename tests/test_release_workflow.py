@@ -70,9 +70,9 @@ class ActualCurrentReleaseNotesTest(unittest.TestCase):
         capture && index($0, "## [") == 1 { exit }
         capture { print }'''
         notes=subprocess.check_output(['awk','-v','version='+version,program,str(ROOT/'CHANGELOG.md')],text=True)
-        self.assertIn('Kat-Manager v0.2.0',notes)
+        self.assertIn('kat manage',notes)
         self.assertIn('kat.service',notes)
-        self.assertIn('bash kat.sh migrate',notes)
+        self.assertIn('kat manage migrate',notes)
         self.assertIn('SHA256',notes)
         self.assertNotIn('--family 4',notes)
         self.assertNotIn('## [',notes)

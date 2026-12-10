@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from contextlib import contextmanager
 from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -98,11 +97,28 @@ def consolidated_fixture(entries=None, state='active', marks=None):
     return plan, packet, configs
 
 
-@contextmanager
-def manager_pins():
-    # Explicit offline pins; no upstream downloads or published identities.
-    with patch.object(sources, 'KAT_MANAGER_COMMIT', 'b'*40), patch.object(sources, 'KAT_MANAGER_SHA256', {n: 'c'*64 for n in ('kat.sh', 'kat_manager.py', 'kat_config.py')}):
-        yield
+def capabilities(**changes):
+    data = {'manage_api': 1, 'version': '0.9.0', 'layout': 'kat.service+config.json',
+            'kinds': ['ss', 'anytls', 'trojan', 'socks5'], 'actions': ['install'],
+            'install_flags': ['--host', '--port', '--sha256', '--yes']}
+    data.update(changes)
+    return json.dumps(data, separators=(',', ':')) + '\n'
+
+
+def reuse_source(version='0.7.1', sha256='a'*64):
+    return {'repository': 'shui1iao/Kat-Server',
+            'server': {'mode': 'reuse', 'version': version, 'sha256': sha256}}
+
+
+def new_source(binary=b'OFFLINE core', version='0.9.0'):
+    digest = hashlib.sha256(binary).hexdigest()
+    asset = 'kat-' + version + '-linux-amd64'
+    base = 'https://github.com/shui1iao/Kat-Server/releases/download/v' + version + '/'
+    checksum = (digest + '  ' + asset + '\n').encode()
+    return {'repository': 'shui1iao/Kat-Server',
+            'server': {'mode': 'new', 'version': 'v' + version, 'sha256': digest,
+                       'binary': {'url': base + asset, 'sha256': digest},
+                       'checksum': {'url': base + asset + '.sha256', 'sha256': hashlib.sha256(checksum).hexdigest()}}}
 
 
 class KatContractTests(unittest.TestCase):
@@ -190,19 +206,16 @@ class KatContractTests(unittest.TestCase):
 
     def test_install_only_frozen_set_reuses_core_never_updates_or_bootstraps(self):
         plan,packet,_=consolidated_fixture([named_inbound('anytls')]);k.parse_nodes('ss',plan,frame(packet))
-        source={'commit':'b'*40,'files':{name:{'url':'https://raw.githubusercontent.com/shui1iao/Kat-Manager/'+'b'*40+'/'+name,'sha256':'c'*64}
-                         for name in ('kat.sh','kat_manager.py','kat_config.py')},
-                'server':{'mode':'reuse','version':'0.7.1','sha256':'a'*64}}
-        with manager_pins():
-            command=k.install_command('ss','example.invalid','12345',plan,source)
-        self.assertIn('install ss --host example.invalid --port 12345 --binary /usr/local/bin/kat --sha256 '+('a'*64)+' --version 0.7.1',command)
-        self.assertIn('--help',command)
-        self.assertIn(plan['digest'],command)
-        self.assertIn('python3',k.preflight_command())
-        for forbidden in ('apt-get','apk add',' update ', '/usr/local/bin/kat run'):
-            # The final install command has no direct Kat execution; Manager
-            # alone performs its authorized new-install self-check/start.
-            self.assertNotIn(forbidden,command)
+        digest = k.validate_capabilities(capabilities(), 'ss', 'example.invalid', '12345', existing=True)
+        command = k.install_command('ss', 'example.invalid', '12345', plan, reuse_source(), digest)
+        self.assertIn('manage install ss --host example.invalid --port 12345 --sha256 '+('a'*64)+' --yes', command)
+        self.assertIn('binary=/usr/local/bin/kat', command)
+        self.assertIn('"$binary" manage capabilities', command)
+        self.assertIn(plan['digest'], command)
+        self.assertNotIn('python3', k.preflight_command())
+        for forbidden in ('apt-get', 'apk add', ' update ', '/usr/local/bin/kat run', '--help',
+                          'python3', 'kat_manager.py', 'kat_config.py', 'kat.sh', 'curl -', 'Kat-Manager'):
+            self.assertNotIn(forbidden, command)
 
     def test_vless_live_surface_removed_history_retained(self):
         source=(ROOT/'telegram-bot/bot.py').read_text();tree=ast.parse(source)
@@ -298,15 +311,15 @@ class ConsolidatedKatTests(unittest.TestCase):
                 nodes = k.parse_nodes(kind, plan, frame(packet))
                 self.assertTrue(k.is_installed(kind, plan, nodes))
 
-    def test_clean_host_readback_and_unpublished_install_command(self):
+    def test_clean_host_readback_and_invalid_install_source(self):
         initial, _, _ = consolidated_fixture()
         raw = {key: value for key, value in initial['records'].items()
                if key[0] in ('binary', 'kernel', 'legacy', 'legacy_trace')}
         raw['binary', 'kat'] = raw['kernel', 'kat'] = b'absent'
         before = k.discovery(frame(raw))
         self.assertEqual(k.parse_nodes('ss', before, frame(raw)), [])
-        with patch.object(sources, 'KAT_MANAGER_COMMIT', ''), self.assertRaisesRegex(sources.SourceError, '新版尚未发布'):
-            k.install_command('ss', 'example.invalid', '', before, {})
+        with self.assertRaises(sources.SourceError):
+            k.install_command('ss', 'example.invalid', '', before, {}, 'c'*64)
         for kind in k.KINDS:
             after, packet, _ = consolidated_fixture([named_inbound(kind)])
             nodes = k.parse_nodes(kind, after, frame(packet))
@@ -315,11 +328,11 @@ class ConsolidatedKatTests(unittest.TestCase):
             nodes = k.parse_nodes(kind, extra, frame(packet))
             with self.assertRaises(k.KatError): k.verify_install(kind, before, extra, nodes)
 
-    def test_old_layout_installation_refuses_even_with_pins(self):
+    def test_old_layout_installation_refuses(self):
         plan, packet, _ = fixture('anytls', state='inactive')
         k.parse_nodes('ss', plan, frame(packet))
-        with manager_pins(), self.assertRaisesRegex(k.KatError, 'bash kat.sh migrate'):
-            k.install_command('ss', 'example.invalid', '', plan, {})
+        with self.assertRaisesRegex(k.KatError, 'kat manage migrate'):
+            k.install_command('ss', 'example.invalid', '', plan, {}, 'c'*64)
 
     def test_readback_requires_only_managed_addition_and_preserves_everything_else(self):
         before, packet, _ = consolidated_fixture([named_inbound('anytls'), named_inbound('ss', 'ss-extra', 8444)])

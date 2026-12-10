@@ -1,9 +1,9 @@
-## v0.7.9 — Kat-Manager v0.2.0 layout support
+## v0.7.9 — Kat built-in management
 
-Kat SS/AnyTLS now read a single `kat.service` / `/etc/kat/config.json`, including
+Kat SS/AnyTLS read a single `kat.service` / `/etc/kat/config.json`, including
 additional named inbounds, while retaining legacy read-only support. Mixed layouts
-fail closed. Installation requires finalized Manager commit/SHA256 pins (currently
-empty, so installation is disabled); it never downloads `main`.
+fail closed. New installation uses Kat-Server ≥0.9.0 built-in `kat manage`, validated
+by actual capabilities rather than a version allowlist. Remote Python is not required.
 
 每次新任务仍查官方最新、冻结同次资产与源码/hash；普通版本/检测项/地区字段/标题与布局变化不再依赖GUKO白名单或业务复刻。Stream接受稳定`guko-unified-v1` machine信封，安全渲染原terminal并保存原JSON，不重算结论/Unknown/国家。其它工具保必要CLI/报告安全，提取失败完整原文兜底；Kat按受支持配置shape和真实CLI而非普通版本门禁，所有TLS/确认/竞态/不能升级已有核边界保。GB5仍5系，无法确认官方latest5则停。详细逐入口表见[EXECUTOR.md](EXECUTOR.md)。
 
@@ -471,7 +471,7 @@ AnyTLS inbound, including migrated additional names and IPv6 listeners, is expor
 Legacy per-instance units/JSON and unscoped markers remain readable. Mixed layouts,
 orphan JSON in the new layout, duplicate/missing names or mismatched markers are
 rejected rather than inferred. Existing nodes never
-run the Manager, require remote Python or change files/services. Unknown or
+run Kat management, require remote Python or change files/services. Unknown or
 conflicting authority fails closed. VLESS new actions and executors are removed;
 old callbacks explicitly reject, while historical records/URI display and remote
 VLESS services stay untouched. Snell is unchanged.
@@ -479,21 +479,28 @@ VLESS services stay untouched. Snell is unchanged.
 Only a separate, expiring, user/chat/server/protocol-bound confirmation may install
 a missing managed inbound (name exactly `ss` or `anytls`, regardless of service
 state). Additional names do not substitute for the managed inbound. Any legacy Kat
-unit blocks installation with an instruction to run `bash kat.sh migrate` on the
-machine first; GUKO never migrates. Manager `install ss|anytls` appends and hot-reloads
-the shared configuration, creating/starting the service only when absent. Readback
-requires the new named inbound and unchanged previous inbounds, global configuration
-and existing TLS/SNI markers. Missing prerequisites stop; dependencies and existing
-shared kernels are never upgraded. The pinned Kat-Manager wrapper/helpers
-and actual reused/new Kat-Server identity are recorded.
+unit blocks installation with an instruction to run `kat manage migrate` (requires
+Kat ≥0.9.0) on the machine first; GUKO never migrates. `kat manage install ss|anytls
+--host … [--port …] --sha256 … --yes` appends and hot-reloads the shared configuration,
+creating/starting the service only when absent. Readback requires exactly one new
+inbound (`ss`/`anytls` or auto-named `ss-2`/`anytls-2`) and unchanged previous inbounds,
+global configuration and existing TLS/SNI markers. Missing prerequisites stop;
+dependencies are never installed and existing shared kernels are never upgraded.
 
-In `tool_sources.py`, fill `KAT_MANAGER_COMMIT` with the finalized v0.2.0 40-character
-lowercase commit hash and `KAT_MANAGER_SHA256` with the three 64-character hashes for
-`kat.sh`, `kat_manager.py`, and `kat_config.py`, all from that commit. Until all four
-values are filled, installation is safely disabled (viewing still works), with no
-`main` fallback. Each file is hash-checked locally and again before remote execution.
-`tests/test_tool_sources.py` covers empty/partial pins, fixed URLs and per-file hash
-mismatches; `tests/test_kat_task.py` covers refusal before preflight/downloads.
+New installation needs Kat-Server ≥0.9.0 built-in management, checked through bounded,
+single-line `kat manage capabilities` JSON: manage_api=1, matching layout, install
+action, selected kind and every used install flag (including --yes). Existing
+`/usr/local/bin/kat` is used without any download or upgrade. Unsupported kernels
+are refused with an explicit instruction to upgrade first (`kat manage update` or
+manually to ≥0.9.0). Only a missing kernel resolves official stable latest, freezing
+the binary and same-release `.sha256` and checking hashes remotely before probing
+capabilities. When latest is still 0.8.4 without manage, installation safely refuses;
+there is no old installer fallback or apt dependency bootstrap. JSON is parsed in
+GUKO, not with remote Python/jq. Probe and install own separate self-cleaning temp
+directories; installation downloads the same frozen assets again and requires the
+exact approved capabilities digest, avoiding a persistent executable across SSH
+sessions. Offline tests cover incompatible/malformed/oversized capabilities, old
+existing kernels, SHA256 verification, Python-free scripts, confirmation and races.
 
 Readback is file evidence,
 not connectivity or effective-credential verification. Unknown TLS export is marked
