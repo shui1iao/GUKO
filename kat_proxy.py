@@ -22,6 +22,9 @@ MAX_TOTAL = 4 << 20
 MAX_WIRE = 18 << 20
 SNAPSHOT_EXIT = 20
 ERROR = 'Kat发现不完整、配置不受支持或存在后端冲突；已拒绝安装/修改，请手动检查'
+MIGRATE = '存在旧布局Kat单元；GUKO不发起安装，请先在机器上执行 Kat-Manager 的 bash kat.sh migrate'
+CONFIG = '/etc/kat/config.json'
+INBOUND_NAME = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}'
 HEAD = 'GUKO_KAT_V1\n'
 TAIL = 'GUKO_KAT_END\n'
 
@@ -90,9 +93,9 @@ props() {
 discover() {
  total=0
  [ ! -L /etc/kat ] || bad
- list1=$(systemctl list-unit-files --type=service --no-legend --no-pager 'kat-*.service' 2>/dev/null) || bad
- list2=$(systemctl list-units --all --type=service --no-legend --no-pager --plain 'kat-*.service' 2>/dev/null) || bad
- units=$(printf '%s\n%s\nkat-ss.service\nkat-anytls.service\n' "$list1" "$list2" | awk 'NF {print $1}')
+ list1=$(systemctl list-unit-files --type=service --no-legend --no-pager 'kat.service' 'kat-*.service' 2>/dev/null) || bad
+ list2=$(systemctl list-units --all --type=service --no-legend --no-pager --plain 'kat.service' 'kat-*.service' 2>/dev/null) || bad
+ units=$(printf '%s\n%s\nkat.service\nkat-ss.service\nkat-anytls.service\n' "$list1" "$list2" | awk 'NF {print $1}')
  # Include custom-named active services, anchored ONLY by an actual Kat exe.
  proc_count=0
  for proc in /proc/[0-9]*; do
@@ -180,7 +183,7 @@ discover() {
  done
  # Partial standard-unit traces never count as clean absence.
  for d in /etc/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
-  for f in "$d"/kat-*.service.d; do
+  for f in "$d"/kat.service.d "$d"/kat-*.service.d; do
    if [ -e "$f" ] || [ -L "$f" ]; then bad; fi
   done
  done
@@ -258,15 +261,21 @@ def properties(data):
     return result
 
 
-def unit_config(raw):
+def unit_config(raw, consolidated=False):
     allowed = {'Description', 'After', 'Wants', 'Type', 'User', 'Group', 'ExecStart',
                'Restart', 'RestartSec', 'LimitNOFILE', 'WantedBy'}
+    if consolidated:
+        allowed.add('ExecReload')
     seen, marks, start, section = set(), {}, None, None
     for line in text(raw).splitlines():
         if not line or line.startswith('#'):
             if line.startswith('# KatManager'):
                 key, sep, value = line[12:].partition('=')
-                if not sep or key not in ('SHA256', 'TLS', 'SNI', 'Adopted') or key in marks:
+                # Kat-Manager 0.2.0 keeps a legacy unit's adoption stamp per inbound (or once, globally).
+                valid = (key in ('SHA256', 'Adopted') or re.fullmatch(r'(TLS|SNI|Adopted)\.' + INBOUND_NAME, key)) if consolidated else key in ('SHA256', 'TLS', 'SNI', 'Adopted')
+                if not sep or not valid or key in marks:
+                    reject()
+                if key.partition('.')[0] == 'Adopted' and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', value):
                     reject()
                 marks[key] = value
             continue
@@ -279,6 +288,8 @@ def unit_config(raw):
         if not sep or key not in allowed or key in seen:
             reject()
         seen.add(key)
+        if key == 'ExecReload' and (section != '[Service]' or value != '/bin/kill -HUP $MAINPID'):
+            reject()
         if key == 'ExecStart':
             if section != '[Service]':
                 reject()
@@ -287,6 +298,8 @@ def unit_config(raw):
             except ValueError:
                 reject()
     if not start or len(start) != 3 or start[:2] != ['/usr/local/bin/kat', 'run']:
+        reject()
+    if consolidated and (start[2] != CONFIG or 'ExecReload' not in seen or 'SHA256' not in marks):
         reject()
     return safe_path(start[2]), marks, start
 
@@ -323,7 +336,9 @@ def discovery(raw):
             state = p.get('ActiveState')
             if state not in ('active', 'inactive', 'failed') or state == 'active' and p.get('SubState') != 'running':
                 reject()
-            path, marks, argv = unit_config(r['unitfile', name])
+            path, marks, argv = unit_config(r['unitfile', name], name == 'kat.service')
+            if name == 'kat.service' and p.get('FragmentPath') != '/etc/systemd/system/kat.service':
+                reject()
             if not p.get('FragmentPath') or core is None:
                 reject()
             # systemd structured ExecStart includes dynamic timestamps; only a
@@ -346,6 +361,11 @@ def discovery(raw):
                 reject()
             instances.append({'unit': name, 'path': path, 'state': state, 'markers': marks})
             paths.add(path)
+        consolidated = any(i['unit'] == 'kat.service' for i in instances)
+        if consolidated and len(instances) != 1:
+            reject('新旧Kat布局混存，已拒绝安装/导出；请先在机器上检查并执行 Kat-Manager 的 bash kat.sh migrate')
+        if consolidated and paths != {CONFIG}:
+            reject()
         legacy = {}
         for kind in KINDS:
             p = properties(r['legacy', kind])
@@ -358,7 +378,10 @@ def discovery(raw):
             legacy[kind] = {'trace': trace == '1' or p.get('LoadState') != 'not-found',
                             'conflict': active != 'inactive' or p.get('UnitFileState', '') not in ('', 'disabled', 'not-found', 'masked')}
         return {'digest': hashlib.sha256(raw.encode()).hexdigest(), 'records': r,
-                'instances': instances, 'paths': sorted(paths), 'core': core, 'legacy': legacy}
+                'instances': instances, 'paths': sorted(paths), 'core': core, 'legacy': legacy,
+                'layout': 'consolidated' if consolidated else 'legacy' if instances else 'absent'}
+    except KatError:
+        raise
     except (KeyError, ValueError, TypeError, UnicodeError):
         reject()
 
@@ -403,6 +426,81 @@ def endpoint(value):
     return ip, int(match[2])
 
 
+def validate_consolidated(data, marks):
+    """Names are the v0.2 authority; never apply one inbound's TLS to another."""
+    names = {}
+    managed = dict(PROTOCOL, trojan='trojan', socks5='socks5')
+    for inbound in data['inbounds']:
+        if not isinstance(inbound, dict):
+            reject()
+        name = inbound.get('name')
+        if not isinstance(name, str) or not re.fullmatch(INBOUND_NAME, name) or name in names:
+            reject()
+        if name in managed and inbound.get('protocol') != managed[name]:
+            reject()
+        names[name] = inbound
+    for key, value in marks.items():
+        if key == 'SHA256':
+            continue
+        marker, name = key.split('.', 1)
+        if name not in names or not value or names[name].get('protocol') not in ('anytls', 'trojan'):
+            reject()
+        if marker == 'SNI':
+            tls = names[name].get('tls')
+            if names[name]['protocol'] != 'trojan' or not isinstance(tls, dict) or set(tls) != {'cert', 'key'}:
+                reject()
+            safe_path(tls['cert']); safe_path(tls['key'])
+    for name, inbound in names.items():
+        if inbound.get('protocol') in ('anytls', 'trojan') and 'TLS.' + name not in marks:
+            reject()
+
+
+def inbound_markers(owner, inbound):
+    if owner['unit'] != 'kat.service':
+        return owner['markers']
+    return {key: owner['markers'][key + '.' + inbound['name']]
+            for key in ('TLS', 'SNI') if key + '.' + inbound['name'] in owner['markers']}
+
+
+def is_installed(kind, plan, nodes):
+    if kind not in KINDS:
+        reject()
+    if plan['layout'] == 'consolidated':
+        return any(n['name'] == kind for n in nodes)
+    return bool(nodes)
+
+
+def require_installable(plan):
+    if plan['layout'] == 'legacy':
+        reject(MIGRATE)
+    if plan['layout'] not in ('absent', 'consolidated'):
+        reject()
+    if plan['layout'] == 'absent' and plan['paths']:
+        reject('存在无权威Kat服务对应的配置，已拒绝安装')
+
+
+def verify_install(kind, before, after, nodes):
+    """Require the managed addition, preserving ALL previous inbound content."""
+    require_installable(before)
+    if after['layout'] != 'consolidated' or not is_installed(kind, after, nodes):
+        reject('安装后未发现新布局的受管Kat入站，未宣称成功；请手动检查')
+    current = after['configs'][CONFIG]
+    added = [i for i in current['inbounds'] if i['name'] == kind]
+    if len(added) != 1 or added[0]['protocol'] != PROTOCOL[kind]:
+        reject()
+    if before['layout'] == 'consolidated':
+        previous = before['configs'][CONFIG]
+        rest = dict(current, inbounds=[i for i in current['inbounds'] if i['name'] != kind])
+        old_marks = before['instances'][0]['markers']
+        new_marks = {key: value for key, value in after['instances'][0]['markers'].items()
+                     if key not in ('TLS.' + kind, 'SNI.' + kind)}
+        if (json.dumps(rest, sort_keys=True, separators=(',', ':')) != json.dumps(previous, sort_keys=True, separators=(',', ':'))
+                or new_marks != old_marks):
+            reject('安装后其它Kat入站/全局配置/TLS标记发生变化，未宣称成功；请手动检查')
+    elif len(current['inbounds']) != 1:
+        reject('安装后出现非预期Kat入站，未宣称成功；请手动检查')
+
+
 def parse_nodes(kind, plan, raw):
     if kind not in KINDS:
         reject()
@@ -426,6 +524,8 @@ def parse_nodes(kind, plan, raw):
             expected = list if key in ('providers','outbounds','groups','rule_sets') else dict
             if not isinstance(data[key], expected):
                 reject()
+        if plan['layout'] == 'consolidated':
+            validate_consolidated(data, plan['instances'][0]['markers'])
         for index, inbound in enumerate(data['inbounds']):
             if not isinstance(inbound, dict) or inbound.get('protocol') not in ('shadowsocks','anytls','trojan','socks5','snell','vless'):
                 reject()
@@ -488,7 +588,7 @@ def parse_nodes(kind, plan, raw):
                         reject()
                     if (options.get('session_bytes') or 1048576) < (options.get('stream_bytes') or 131072):
                         reject()
-                    marks = owner['markers']
+                    marks = inbound_markers(owner, inbound)
                     policy = marks.get('TLS')
                     if 'SNI' in marks or policy not in (None,'random-insecure','legacy-insecure'):
                         reject()
@@ -510,6 +610,9 @@ def parse_nodes(kind, plan, raw):
                             node['tls_paths'] = [(tls['cert'],False),(tls['key'],True)]
                 nodes.append(node)
     plan['config_hashes'] = {path: hashlib.sha256(r['config',path]).hexdigest() for path in configs}
+    # Kept only in this in-process snapshot for semantic post-install checks.
+    # Never included in job logs or source metadata.
+    plan['configs'] = configs
     legacy = plan['legacy'][kind]
     if legacy['conflict'] or not nodes and legacy['trace']:
         reject('存在旧后端运行/残留或状态不明；不回退旧配置、不自动安装')
@@ -579,9 +682,11 @@ def install_command(kind, host, default_port, plan, source):
     The Manager lock and own install refusal remain additional guardrails. No
     update action, dependency bootstrap or implicit installation from ensure.
     """
-    from tool_sources import shell_download
+    from tool_sources import shell_download, validate_kat_source
     if kind not in KINDS:
         reject()
+    require_installable(plan)
+    validate_kat_source(source)
     host = checked_string(host)
     if not re.fullmatch(r'[A-Za-z0-9.:_-]+', host):
         reject()

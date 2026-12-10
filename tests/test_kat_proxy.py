@@ -1,4 +1,4 @@
-"""Kat contract regressions. Test SOURCE only in this change; NOT executed.
+"""Kat contract regressions.
 
 In-memory bounded transport fixtures, no SSH/Telegram/Manager/kernel/network.
 These are protocol fixtures, never presented as live fleet evidence.
@@ -11,9 +11,12 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 import kat_proxy as k
+import tool_sources as sources
 
 
 def frame(items):
@@ -61,6 +64,45 @@ def fixture(kind='anytls', state='active', extra=False):
     packet=dict(r)
     packet.update({('config',path):encode(data) for path,data in configs.items()})
     return plan,packet,configs
+
+
+def named_inbound(kind, name=None, port=None):
+    return dict(inbound(kind, port or (8443 if kind == 'ss' else 443)), name=name or kind)
+
+
+def consolidated_fixture(entries=None, state='active', marks=None):
+    old_plan, _, _ = fixture('ss', state)
+    r = {key: value for key, value in old_plan['records'].items()
+         if key[0] in ('binary', 'kernel', 'legacy', 'legacy_trace')}
+    unit = 'kat.service'
+    props = old_plan['records']['unit', 'kat-ss.service'].decode().replace('kat-ss.service', unit).replace('/etc/kat/ss.json', k.CONFIG)
+    r['unit', unit] = props.encode()
+    entries = [named_inbound('anytls'), named_inbound('ss')] if entries is None else entries
+    markers = {'SHA256': 'a'*64}
+    markers.update({'TLS.' + i['name']: 'random-insecure' for i in entries if i['protocol'] in ('anytls', 'trojan')})
+    if marks is not None:
+        markers.update(marks)
+    raw_marks = ''.join('# KatManager' + key + '=' + value + '\n' for key, value in markers.items())
+    r['unitfile', unit] = (raw_marks + '[Unit]\nDescription=Kat\nAfter=network.target\n'
+                          '[Service]\nType=simple\nUser=root\nExecStart=/usr/local/bin/kat run ' + k.CONFIG + '\n'
+                          'ExecReload=/bin/kill -HUP $MAINPID\nRestart=on-failure\nRestartSec=3\n'
+                          'LimitNOFILE=1048576\n[Install]\nWantedBy=multi-user.target\n').encode()
+    if state == 'active':
+        r['cmdline', unit] = b'/usr/local/bin/kat\0run\0' + k.CONFIG.encode() + b'\0'
+        r['cgroup', unit] = ('0::/system.slice/' + unit + '\n').encode().hex().encode()
+    r['configpath', k.CONFIG] = k.CONFIG.encode()
+    configs = {k.CONFIG: {'inbounds': entries, 'limits': {}}}
+    plan = k.discovery(frame(r))
+    packet = dict(r)
+    packet['config', k.CONFIG] = encode(configs[k.CONFIG])
+    return plan, packet, configs
+
+
+@contextmanager
+def manager_pins():
+    # Explicit offline pins; no upstream downloads or published identities.
+    with patch.object(sources, 'KAT_MANAGER_COMMIT', 'b'*40), patch.object(sources, 'KAT_MANAGER_SHA256', {n: 'c'*64 for n in ('kat.sh', 'kat_manager.py', 'kat_config.py')}):
+        yield
 
 
 class KatContractTests(unittest.TestCase):
@@ -147,11 +189,12 @@ class KatContractTests(unittest.TestCase):
             self.assertIn(required,command)
 
     def test_install_only_frozen_set_reuses_core_never_updates_or_bootstraps(self):
-        plan,packet,_=fixture();k.parse_nodes('anytls',plan,frame(packet))
-        source={'files':{name:{'url':'https://raw.githubusercontent.com/shui1iao/Kat-Manager/'+'b'*40+'/'+name,'sha256':'c'*64}
+        plan,packet,_=consolidated_fixture([named_inbound('anytls')]);k.parse_nodes('ss',plan,frame(packet))
+        source={'commit':'b'*40,'files':{name:{'url':'https://raw.githubusercontent.com/shui1iao/Kat-Manager/'+'b'*40+'/'+name,'sha256':'c'*64}
                          for name in ('kat.sh','kat_manager.py','kat_config.py')},
                 'server':{'mode':'reuse','version':'0.7.1','sha256':'a'*64}}
-        command=k.install_command('ss','example.invalid','12345',plan,source)
+        with manager_pins():
+            command=k.install_command('ss','example.invalid','12345',plan,source)
         self.assertIn('install ss --host example.invalid --port 12345 --binary /usr/local/bin/kat --sha256 '+('a'*64)+' --version 0.7.1',command)
         self.assertIn('--help',command)
         self.assertIn(plan['digest'],command)
@@ -173,6 +216,136 @@ class KatContractTests(unittest.TestCase):
             self.assertNotIn(forbidden,source[start:end])
         from proxy_nodes import render_snapshot,ProxyReadError
         with self.assertRaises(ProxyReadError):render_snapshot('vless','example.invalid',{})
+
+
+class ConsolidatedKatTests(unittest.TestCase):
+    def test_discovery_and_all_named_nodes_including_migrated_ipv6(self):
+        entries = [named_inbound('ss'), named_inbound('ss', 'ss-extra', 8444),
+                   named_inbound('anytls'), named_inbound('anytls', 'anytls-taipei101', 9443)]
+        plan, packet, _ = consolidated_fixture(entries)
+        self.assertEqual(plan['layout'], 'consolidated')
+        self.assertEqual(plan['paths'], [k.CONFIG])
+        for kind in k.KINDS:
+            nodes = k.parse_nodes(kind, plan, frame(packet))
+            out, complete = k.render(kind, '2001:db8::1', nodes)
+            self.assertTrue(complete)
+            self.assertEqual(out.count('Surge:'), 2)
+            self.assertIn('kat.service/', out)
+            self.assertIn(k.CONFIG, out)
+            self.assertIn('[2001:db8::1]', out)
+        self.assertEqual(nodes[1]['bind'], '::')
+        self.assertIn('anytls-taipei101', out)
+        self.assertIn('test%2F%40secret@', out)
+        self.assertIn('kat.service.d', k.SHELL)
+        self.assertIn("'kat.service' 'kat-*.service'", k.SHELL)
+
+    def test_named_tls_policy_is_per_inbound_and_trojan_sni_does_not_leak(self):
+        extra = dict(named_inbound('anytls', 'anytls-old', 9443),
+                     tls={'cert': '/etc/kat/anytls/old.crt', 'key': '/etc/kat/anytls/old.key'})
+        trojan = {'name': 'trojan', 'protocol': 'trojan', 'listen': '[::]:444',
+                  'tls': {'cert': '/etc/kat/trojan/cert.pem', 'key': '/etc/kat/trojan/key.pem'}}
+        plan, packet, _ = consolidated_fixture([named_inbound('anytls'), extra, trojan],
+                        marks={'TLS.anytls-old': 'legacy-insecure', 'TLS.trojan': 'provided', 'SNI.trojan': 'example.invalid'})
+        nodes = k.parse_nodes('anytls', plan, frame(packet))
+        self.assertTrue(all(n['tls_supported'] for n in nodes))
+        self.assertNotIn('tls_paths', nodes[0])
+        self.assertEqual(nodes[1]['tls_paths'][1], ('/etc/kat/anytls/old.key', True))
+        plan['instances'][0]['markers']['TLS.anytls-old'] = 'random-insecure'
+        with self.assertRaises(k.KatError): k.parse_nodes('anytls', plan, frame(packet))
+
+    def test_consolidated_shape_and_markers_fail_closed(self):
+        for mode in ('missing-name', 'duplicate-name', 'reserved-mismatch', 'unknown-marker', 'unscoped-marker',
+                     'missing-tls', 'wrong-sni', 'wrong-config', 'missing-reload', 'wrong-fragment', 'missing-hash'):
+            plan, packet, configs = consolidated_fixture()
+            data = configs[k.CONFIG]
+            if mode == 'missing-name': data['inbounds'][0].pop('name')
+            if mode == 'duplicate-name': data['inbounds'].append(copy.deepcopy(data['inbounds'][0]))
+            if mode == 'reserved-mismatch': data['inbounds'][0]['name'] = 'ss'
+            if mode == 'unknown-marker': packet['unitfile', 'kat.service'] += b'# KatManagerTLS.not-here=random-insecure\n'
+            if mode == 'unscoped-marker': packet['unitfile', 'kat.service'] += b'# KatManagerTLS=random-insecure\n'
+            if mode == 'missing-tls': packet['unitfile', 'kat.service'] = packet['unitfile', 'kat.service'].replace(b'# KatManagerTLS.anytls=random-insecure\n', b'')
+            if mode == 'wrong-sni': packet['unitfile', 'kat.service'] += b'# KatManagerSNI.anytls=example.invalid\n'
+            if mode == 'wrong-config': packet['unitfile', 'kat.service'] = packet['unitfile', 'kat.service'].replace(k.CONFIG.encode(), b'/etc/kat/ss.json')
+            if mode == 'missing-reload': packet['unitfile', 'kat.service'] = packet['unitfile', 'kat.service'].replace(b'ExecReload=/bin/kill -HUP $MAINPID\n', b'')
+            if mode == 'wrong-fragment': packet['unit', 'kat.service'] = packet['unit', 'kat.service'].replace(b'/etc/systemd/system/kat.service', b'/usr/lib/systemd/system/kat.service')
+            if mode == 'missing-hash': packet['unitfile', 'kat.service'] = packet['unitfile', 'kat.service'].replace(('# KatManagerSHA256=' + 'a'*64 + '\n').encode(), b'')
+            packet['config', k.CONFIG] = encode(data)
+            discovery_packet = {key: value for key, value in packet.items() if key[0] != 'config'}
+            with self.subTest(mode=mode), self.assertRaises(k.KatError):
+                plan = k.discovery(frame(discovery_packet))
+                k.parse_nodes('anytls', plan, frame(packet))
+
+    def test_new_and_old_units_or_orphan_configs_refuse(self):
+        for state in ('active', 'inactive', 'failed'):
+            new, _, _ = consolidated_fixture()
+            old, _, _ = fixture('ss', state)
+            mixed = dict(new['records'])
+            mixed.update({key: value for key, value in old['records'].items()
+                          if key[0] in ('unit', 'unitfile', 'cmdline', 'cgroup', 'configpath')})
+            with self.subTest(state=state), self.assertRaisesRegex(k.KatError, 'migrate'):
+                k.discovery(frame(mixed))
+        plan, _, _ = consolidated_fixture()
+        raw = dict(plan['records']); raw['configpath', '/etc/kat/ss.json'] = b'/etc/kat/ss.json'
+        with self.assertRaises(k.KatError): k.discovery(frame(raw))
+
+    def test_managed_name_not_protocol_or_state_defines_installed(self):
+        for kind in k.KINDS:
+            for state in ('active', 'inactive', 'failed'):
+                plan, packet, _ = consolidated_fixture([named_inbound(kind, kind + '-extra')], state)
+                nodes = k.parse_nodes(kind, plan, frame(packet))
+                self.assertFalse(k.is_installed(kind, plan, nodes))
+                plan, packet, _ = consolidated_fixture([named_inbound(kind)], state)
+                nodes = k.parse_nodes(kind, plan, frame(packet))
+                self.assertTrue(k.is_installed(kind, plan, nodes))
+
+    def test_clean_host_readback_and_unpublished_install_command(self):
+        initial, _, _ = consolidated_fixture()
+        raw = {key: value for key, value in initial['records'].items()
+               if key[0] in ('binary', 'kernel', 'legacy', 'legacy_trace')}
+        raw['binary', 'kat'] = raw['kernel', 'kat'] = b'absent'
+        before = k.discovery(frame(raw))
+        self.assertEqual(k.parse_nodes('ss', before, frame(raw)), [])
+        with patch.object(sources, 'KAT_MANAGER_COMMIT', ''), self.assertRaisesRegex(sources.SourceError, '新版尚未发布'):
+            k.install_command('ss', 'example.invalid', '', before, {})
+        for kind in k.KINDS:
+            after, packet, _ = consolidated_fixture([named_inbound(kind)])
+            nodes = k.parse_nodes(kind, after, frame(packet))
+            k.verify_install(kind, before, after, nodes)
+            extra, packet, _ = consolidated_fixture()
+            nodes = k.parse_nodes(kind, extra, frame(packet))
+            with self.assertRaises(k.KatError): k.verify_install(kind, before, extra, nodes)
+
+    def test_old_layout_installation_refuses_even_with_pins(self):
+        plan, packet, _ = fixture('anytls', state='inactive')
+        k.parse_nodes('ss', plan, frame(packet))
+        with manager_pins(), self.assertRaisesRegex(k.KatError, 'bash kat.sh migrate'):
+            k.install_command('ss', 'example.invalid', '', plan, {})
+
+    def test_readback_requires_only_managed_addition_and_preserves_everything_else(self):
+        before, packet, _ = consolidated_fixture([named_inbound('anytls'), named_inbound('ss', 'ss-extra', 8444)])
+        k.parse_nodes('ss', before, frame(packet))
+        after, packet, configs = consolidated_fixture([named_inbound('anytls'), named_inbound('ss', 'ss-extra', 8444), named_inbound('ss')])
+        nodes = k.parse_nodes('ss', after, frame(packet))
+        k.verify_install('ss', before, after, nodes)
+        for mode in ('other-password', 'other-name', 'global', 'marker', 'missing-managed'):
+            bad = copy.deepcopy(after)
+            if mode == 'other-password': bad['configs'][k.CONFIG]['inbounds'][0]['anytls']['password'] = 'changed'
+            if mode == 'other-name': bad['configs'][k.CONFIG]['inbounds'][1]['name'] = 'renamed'
+            if mode == 'global': bad['configs'][k.CONFIG]['limits'] = {'max_connections': 1}
+            if mode == 'marker': bad['instances'][0]['markers']['TLS.anytls'] = 'legacy-insecure'
+            with self.subTest(mode=mode), self.assertRaises(k.KatError):
+                k.verify_install('ss', before, bad, [] if mode == 'missing-managed' else nodes)
+
+    def test_new_layout_snapshot_and_command_authority_checks_remain_strict(self):
+        for field, bad_value in (('DropInPaths=', 'DropInPaths=/etc/systemd/system/kat.service.d/x.conf'),
+                                 ('NeedDaemonReload=no', 'NeedDaemonReload=yes')):
+            plan, _, _ = consolidated_fixture()
+            raw = dict(plan['records'])
+            raw['unit', 'kat.service'] = raw['unit', 'kat.service'].replace(field.encode(), bad_value.encode())
+            with self.assertRaises(k.KatError): k.discovery(frame(raw))
+        plan, packet, _ = consolidated_fixture()
+        packet['configsig', k.CONFIG] = b'changed'
+        with self.assertRaises(k.KatError): k.parse_nodes('anytls', plan, frame(packet))
 
 
 if __name__=='__main__':unittest.main()

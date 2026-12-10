@@ -39,7 +39,7 @@ from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.8').strip() or '0.7.8'
+GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.9').strip() or '0.7.9'
 DATA_DIR = Path(os.environ.get('DATA_DIR', '/data'))
 SERVERS_JSON = Path(os.environ.get('GUKO_INV') or os.environ.get('VPSPILOT_INV') or DATA_DIR / 'servers.json')
 KULIN_BASE_URL = os.environ.get('KULIN_BASE_URL') or os.environ.get('KOMARI_BASE_URL') or ''
@@ -72,15 +72,13 @@ SCRIPT_SOURCES = {
 PROXY_TOOLS = {
     'ss': {
         'name': 'Kat SS',
-        'service': 'kat-ss',
-        'script_url': 'https://raw.githubusercontent.com/shui1iao/Kat-Manager/main/kat.sh',
+        'service': 'kat',
         'install_arg': 'install',
         'button': '🔐 SS',
     },
     'anytls': {
         'name': 'Kat AnyTLS',
-        'service': 'kat-anytls',
-        'script_url': 'https://raw.githubusercontent.com/shui1iao/Kat-Manager/main/kat.sh',
+        'service': 'kat',
         'install_arg': 'install',
         'button': '🛡 AnyTLS',
     },
@@ -3127,8 +3125,8 @@ async def offer_kat_install(bot, chat_id, s, kind, requester):
         'user_id':requester, 'chat_id':chat_id, 'expires':time.time()+600,
         'host_hash':hashlib.sha256(str(s.get('host')).encode()).hexdigest()}
     await bot.send_message(chat_id,
-        f'{s.get("name")}：完整只读发现未找到Kat {kind}。\n'
-        '是否明确安装这个协议？将创建配置/服务并启动；缺前置依赖停止，不安装依赖、不升级已有共享内核，不改变其它协议。\n'
+        f'{s.get("name")}：完整只读发现未找到Kat受管 {kind} 入站（附加入站不替代受管入站）。\n'
+        '是否明确安装这个协议？仅追加缺失受管入站并热重载，无kat.service时才创建服务并启动；缺前置依赖停止，不安装依赖、不升级已有共享内核，不改变其它入站。\n'
         '确认仅对本服务器/本协议有效，10分钟后失效。',
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton('✅ 确认新安装 Kat '+kind, callback_data='katinstall:'+token)],
@@ -3196,14 +3194,18 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
         installed_now = False
         installation_attempted = False
         install_rc = None
-        if not nodes and authorized:
+        if authorized:
+            kat_proxy.require_installable(plan)
+        if not kat_proxy.is_installed(kind, plan, nodes) and authorized:
+            tool_sources.kat_manager_pin()  # Fail before preflight/downloads if unpublished.
             code, answer = await kat_transport(s, kat_proxy.preflight_command(), limit=4096)
             if code != 0 or answer.strip() != 'GUKO_KAT_PREFLIGHT_OK':
                 kat_proxy.reject('Kat新装缺前置条件：需要root/Linux amd64/systemd/Python3及已有下载工具；未安装依赖或变更服务')
             source = await resolve_tool(jid, tool_sources.kat_install_source, plan['core'])
             # Re-discover AFTER source resolution; changed authority/JSON stops.
             fresh_plan, fresh_nodes = await read_kat_snapshot(s, kind)
-            if fresh_nodes:
+            kat_proxy.require_installable(fresh_plan)
+            if kat_proxy.is_installed(kind, fresh_plan, fresh_nodes):
                 plan, nodes = fresh_plan, fresh_nodes
                 job['tool_source']['installation_executed'] = False
             else:
@@ -3225,6 +3227,7 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
                 if (not plan['core'] or plan['core']['sha256'] != expected['sha256']
                         or plan['core']['version'] != expected['version'].lstrip('v')):
                     kat_proxy.reject('安装后Kat内核身份未匹配冻结记录，已停止，不自动重试/升级')
+                kat_proxy.verify_install(kind, fresh_plan, plan, nodes)
                 source['server']['observed_after'] = {'version':plan['core']['version'], 'sha256':plan['core']['sha256']}
                 installed_now = code == 0 and install_rc == 0
                 if not nodes:
@@ -3236,7 +3239,14 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
             output = '未安装所选Kat协议；本次仅完成只读发现，没有安装或修改。'
             job.update(status='done',log=output,target='view')
             await bot.send_message(chat_id, output)
-            await offer_kat_install(bot, chat_id, s, kind, requester)
+            try:
+                kat_proxy.require_installable(plan)
+                tool_sources.kat_manager_pin()
+            except (kat_proxy.KatError, tool_sources.SourceError) as exc:
+                job['log'] += '\n' + str(exc)
+                await bot.send_message(chat_id, str(exc))
+            else:
+                await offer_kat_install(bot, chat_id, s, kind, requester)
             return
         output, complete = kat_proxy.render(kind, s.get('host'), nodes)
         if action == 'kat-confirmed' and installation_attempted and not installed_now:
@@ -3258,6 +3268,14 @@ async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
         except Exception:
             job['artifact_error'] = 'Kat完整历史报告未能保存；未重新运行或伪造历史'
         await send_kat_output(bot, chat_id, output)
+        if not installation_attempted and not kat_proxy.is_installed(kind, plan, nodes):
+            try:
+                kat_proxy.require_installable(plan)
+                tool_sources.kat_manager_pin()
+            except (kat_proxy.KatError, tool_sources.SourceError) as exc:
+                await bot.send_message(chat_id, str(exc))
+            else:
+                await offer_kat_install(bot, chat_id, s, kind, requester)
         if job.get('tool_source'):
             await bot.send_message(chat_id, tool_source_html(job), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     except (kat_proxy.KatError, tool_sources.SourceError) as exc:

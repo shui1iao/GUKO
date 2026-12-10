@@ -1,4 +1,9 @@
-## v0.7.8 — whole-report IPv4 streaming checks
+## v0.7.9 — Kat-Manager v0.2.0 layout support
+
+Kat SS/AnyTLS now read a single `kat.service` / `/etc/kat/config.json`, including
+additional named inbounds, while retaining legacy read-only support. Mixed layouts
+fail closed. Installation requires finalized Manager commit/SHA256 pins (currently
+empty, so installation is disabled); it never downloads `main`.
 
 每次新任务仍查官方最新、冻结同次资产与源码/hash；普通版本/检测项/地区字段/标题与布局变化不再依赖GUKO白名单或业务复刻。Stream接受稳定`guko-unified-v1` machine信封，安全渲染原terminal并保存原JSON，不重算结论/Unknown/国家。其它工具保必要CLI/报告安全，提取失败完整原文兜底；Kat按受支持配置shape和真实CLI而非普通版本门禁，所有TLS/确认/竞态/不能升级已有核边界保。GB5仍5系，无法确认官方latest5则停。详细逐入口表见[EXECUTOR.md](EXECUTOR.md)。
 
@@ -450,27 +455,49 @@ business catalogues or layouts. New jobs request whole-report IPv4 with `--famil
 official CLI v0.5.13 publication and dependency verification must precede GUKO
 publication. Unknown execution protocols stop. Existing history is not rerun or relabelled.
 
-`python scripts/build-source.py` creates `dist/guko-v0.7.8-source.zip` and SHA256SUMS
+`python scripts/build-source.py` creates `dist/guko-v0.7.9-source.zip` and SHA256SUMS
 from tracked exact GUKO Corresponding Source (excluding unused historical CLI bundles);
 per-task CLI complete source is offered independently at its frozen release.
 No inventory, credentials, private fonts or recursive generated archives are
 included. MIT/AGPL obligations and third-party notices remain intact.
 
-## Kat proxy integration (unchanged in v0.7.8)
+## Kat proxy integration
 
 SS and AnyTLS each have one entry reading all supported Kat instances through
-a bounded POSIX/systemd/proc snapshot, parsed inside GUKO. Existing nodes never
+a bounded POSIX/systemd/proc snapshot, parsed inside GUKO. The new layout is
+`/etc/systemd/system/kat.service` with `/etc/kat/config.json`; inbound names map
+exactly to `KatManagerTLS.<name>` / `KatManagerSNI.<name>` comments. Every SS and
+AnyTLS inbound, including migrated additional names and IPv6 listeners, is exported.
+Legacy per-instance units/JSON and unscoped markers remain readable. Mixed layouts,
+orphan JSON in the new layout, duplicate/missing names or mismatched markers are
+rejected rather than inferred. Existing nodes never
 run the Manager, require remote Python or change files/services. Unknown or
 conflicting authority fails closed. VLESS new actions and executors are removed;
 old callbacks explicitly reject, while historical records/URI display and remote
 VLESS services stay untouched. Snell is unchanged.
 
 Only a separate, expiring, user/chat/server/protocol-bound confirmation may install
-a genuinely absent protocol. Missing prerequisites stop; dependencies and existing
-shared kernels are never upgraded. The same-commit Kat-Manager wrapper/helpers
-and actual reused/new Kat-Server identity are recorded. Readback is file evidence,
+a missing managed inbound (name exactly `ss` or `anytls`, regardless of service
+state). Additional names do not substitute for the managed inbound. Any legacy Kat
+unit blocks installation with an instruction to run `bash kat.sh migrate` on the
+machine first; GUKO never migrates. Manager `install ss|anytls` appends and hot-reloads
+the shared configuration, creating/starting the service only when absent. Readback
+requires the new named inbound and unchanged previous inbounds, global configuration
+and existing TLS/SNI markers. Missing prerequisites stop; dependencies and existing
+shared kernels are never upgraded. The pinned Kat-Manager wrapper/helpers
+and actual reused/new Kat-Server identity are recorded.
+
+In `tool_sources.py`, fill `KAT_MANAGER_COMMIT` with the finalized v0.2.0 40-character
+lowercase commit hash and `KAT_MANAGER_SHA256` with the three 64-character hashes for
+`kat.sh`, `kat_manager.py`, and `kat_config.py`, all from that commit. Until all four
+values are filled, installation is safely disabled (viewing still works), with no
+`main` fallback. Each file is hash-checked locally and again before remote execution.
+`tests/test_tool_sources.py` covers empty/partial pins, fixed URLs and per-file hash
+mismatches; `tests/test_kat_task.py` covers refusal before preflight/downloads.
+
+Readback is file evidence,
 not connectivity or effective-credential verification. Unknown TLS export is marked
 unsupported, never silently insecure. Release verification uses offline regressions and isolated containers, not live
 measurements, installations or Telegram messages. Publishing does not deploy.
 
-After publication, exact Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.8/guko-v0.7.8-source.zip ; verify SHA256SUMS in the same Release. OCI revision identifies the source commit. MIT/AGPL and third-party notices remain applicable.
+After publication, exact Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.9/guko-v0.7.9-source.zip ; verify SHA256SUMS in the same Release. OCI revision identifies the source commit. MIT/AGPL and third-party notices remain applicable.

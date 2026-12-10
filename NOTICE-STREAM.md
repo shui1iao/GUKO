@@ -1,4 +1,4 @@
-# GUKO v0.7.8 — modified integration
+# GUKO v0.7.9 — modified integration
 
 Original GUKO portions retain the MIT LICENSE and existing notices. The unified
 integration (stream_unified.py, kat_proxy.py, tool_sources.py and modified
@@ -39,15 +39,18 @@ Inventories, keys, private fonts, tokens and historical results are excluded.
 Kat integration only interprets the documented SS/AnyTLS configuration identity
 contract. It does not embed or alter Kat-Server / Kat-Manager code or licences.
 An authorized future install downloads the complete official Manager helper set
-at a single recorded commit and retains its upstream notices unchanged. The
+at an explicitly pinned v0.2.0 commit with three fixed SHA256 hashes and retains
+its upstream notices unchanged. Empty pins disable installation, never falling back
+to main. Both the single-service named-inbound layout and legacy read-only layouts
+are supported; legacy layouts require manual migration before any installation. The
 source offer is that immutable repository tree plus the actual Server evidence;
 existing-node reads do not run or download a manager. Original GUKO MIT portions,
 AGPL integration obligations and all third-party notices remain preserved.
 
-## Public v0.7.8 source offer
+## Public v0.7.9 source offer
 
 After publication, this version must offer its exact full
-Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.8/guko-v0.7.8-source.zip
+Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.9/guko-v0.7.9-source.zip
 with SHA256SUMS from the same release. Public image OCI version/revision identify
 this release commit. Private local overlay recipes remain in historical Git only,
 not this public build input. The public Dockerfile builds independently;

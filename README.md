@@ -441,7 +441,7 @@ make check
 - 本版发布前须先完成支持 `--family` 的 Service Unlock v0.5.13 正式发行及依赖核验；v0.5.12 不支持该参数，失败不回退 `--extra-family` 或旧 CLI/脚本混栈。
 - CLI不再用镜像固定版本；每任务查`shui1iao/service-unlock`官方正式latest并冻结tag/commit/arch与同发行asset集合。binary/SHA256SUMS/完整source+vendor ZIP须都匹配发行digest；缓存按摘要复用且重新核hash，每任务仍查新，失败不退旧。实际版本与immutable source offer写入任务/history的`tool_source`；旧历史不重跑、不补新版本标签。
 - 原GUKO MIT通知保留；统一接入修改为AGPL-3.0-only，组合image**不是MIT-only**。见`NOTICE-STREAM.md`、`LICENSES/AGPL-3.0.txt`。提供远程交互的部署须保留准确修改版本的对应源码提供义务。
-- `python scripts/build-source.py`从准确tracked通用源码生成`dist/guko-v0.7.8-source.zip`和SHA256SUMS，含真实集成/构建/许可/测试源码，不含运行数据或递归生成归档。动态CLI完整对应源按本次真实发行单独提供，不复用旧嵌入ZIP。
+- `python scripts/build-source.py`从准确tracked通用源码生成`dist/guko-v0.7.9-source.zip`和SHA256SUMS，含真实集成/构建/许可/测试源码，不含运行数据或递归生成归档。动态CLI完整对应源按本次真实发行单独提供，不复用旧嵌入ZIP。
 - 离线回归：python -m unittest discover -s tests -v（使用镜像依赖；先构建tests/native_fixture.go到tests/native-fixture）。fixture为明确CLI版本的离线HTTPmock输出，不代表真实节点解锁。
 
 ## 本地最新工具策略（2026-11-05）
@@ -451,25 +451,29 @@ make check
 - NextTrace：每任务官方正式latest，按支持架构选发行资产，任务临时程序+PTY；不复用PATH旧版，不写/usr/local/bin。
 - IPQ/NQ：每次读取当前官方入口并确认其真实仓库/commit同内容，随后只执行该commit/hash。真实来源是xykt/IPQuality及LloydAsp/NodeQuality；NQ内部BenchOS/NextTrace/GB5等跟上游，不修改。
 - GB5：仅官方legacy页面明确列出的5系列Linux包；页面403/无可确认链接则明确停止，不复用5.5.1、不迁6、不扫描猜测CDN版本。原GB5名称、评分/CSV/临时低内存swap产品保持。
-- Kat SS/AnyTLS：每协议一个入口，读取全部受支持Kat实例；只读完整确认所选协议未安装后另给限时、用户/chat/服务器/协议绑定的一次性安装确认。旧ensure/install按钮不构成确认。新装才冻结Kat-Manager官方main三组件同commit/各自hash（不靠源码变量/函数token证明能力），已有共享内核只复用，无内核才冻结Kat-Server正式latest资产/hash。缺root/Linux amd64/systemd/Python3/下载工具即停止，不自动装依赖或升级已有内核。Snell维持原独立Manager渠道与行为。VLESS新任务/底层能力删除，旧回调明确失效，历史与远端既有VLESS原样保。
+- Kat SS/AnyTLS：每协议一个入口，读取全部受支持Kat实例；只读完整确认所选协议未安装后另给限时、用户/chat/服务器/协议绑定的一次性安装确认。旧ensure/install按钮不构成确认。新装仅用集中固定的Kat-Manager v0.2.0 commit及三组件SHA256（不拉main；pin未填时安全拒绝），已有共享内核只复用，无内核才冻结Kat-Server正式latest资产/hash。缺root/Linux amd64/systemd/Python3/下载工具即停止，不自动装依赖或升级已有内核。Snell维持原独立Manager渠道与行为。VLESS新任务/底层能力删除，旧回调明确失效，历史与远端既有VLESS原样保。
 - BGP/IPPure/renderer及系统依赖随GUKO维护，不热替换、不自动升级节点。无后台更新器。
 - 当前官方元数据/内容不可得、坏hash、缺必要资产/CLI对应源码或不兼容都停止。历史重发只用原报告/图片及原来源证据；没有证据的旧历史不伪造最新版。
-- 正式完整对应源为同一Release的guko-v0.7.8-source.zip及SHA256SUMS；不以旧公共tag或local归档冒充。许可见NOTICE-STREAM.md。
+- 正式完整对应源为同一Release的guko-v0.7.9-source.zip及SHA256SUMS；不以旧公共tag或local归档冒充。许可见NOTICE-STREAM.md。
 - 公共镜像使用telegram-bot/Dockerfile独立构建，私有Dockerfile.local仅保历史运营配方；公开发布不自动部署任何实例。
 - 离线fixture使用明确标注的CLI/HTTPmock来源，不代表真实服务器解锁结论；发行验证运行范围与结果见发布交付，不以构建冒充业务验收。
 
-## Kat代理契约（本地修改，2026-11-05）
+## Kat代理契约（v0.7.9，2026-12-10）
 
-SS/AnyTLS读取仅用目标已有POSIX shell、systemctl/proc/coreutils作有界快照，GUKO侧解析；不运行远端Kat/Manager view/status/check，不需要远端Python，不访问节点API，不写配置或启停服务。标准和kat-*实例加实际Kat进程锚定的自定义unit可识别，多JSON/多inbound逐项保留；有限发现不完整、未知wrapper/drop-in/相对路径/替换exe、残缺或旧后端冲突一律停止，不当作未安装。完全任意名字且停止、无运行进程锚定的自定义unit，不能据本功能宣称全机不存在；若留下相关Kat配置痕迹则拒绝安装。
+SS/AnyTLS读取仅用目标已有POSIX shell、systemctl/proc/coreutils作有界快照，GUKO侧解析；不运行远端Kat/Manager view/status/check，不需要远端Python，不访问节点API，不写配置或启停服务。识别新布局 `/etc/systemd/system/kat.service` + `/etc/kat/config.json`，以及旧布局kat-*实例和实际Kat进程锚定的自定义unit；多JSON/多inbound逐项保留。新布局按唯一入站name对应 `KatManagerTLS.<name>` / `KatManagerSNI.<name>`，包括迁移后的附加入站；新旧布局混存、孤立JSON、缺失/重复name或标记错配一律拒绝；有限发现不完整、未知wrapper/drop-in/相对路径/替换exe、残缺或旧后端冲突一律停止，不当作未安装。完全任意名字且停止、无运行进程锚定的自定义unit，不能据本功能宣称全机不存在；若留下相关Kat配置痕迹则拒绝安装。
 
 SS2022读取ss.key、2017读取ss.password；SS/AnyTLS每inbound单身份，非空users拒绝。AnyTLS省略tls用已知随机内存证书语义；明确匹配legacy-insecure的单cert/key仅核文件元信息、不读私钥。其它显式TLS/ACME或绑定可达性不明时标unsupported，不编SNI/指纹、不降级为insecure、不宣称完整成功。客户端输出保精确secret及IPv6/Surge转义；AnyTLS URI编码/，Mihomo带udp:true；多节点消息完整分页，不用旧三段/3600字符截断。
 
 输出仅称“Kat实例配置文件中的节点信息，未验证连接/当前生效凭据”；磁盘文件不冒充已reload的内存配置。inactive/failed仍是已安装，不自动启动。Kat有效且旧SSRust/AnyTLSGo inactive/disabled遗留时只读Kat；旧backend活跃、仅旧痕迹或归属不明则拒绝，不回退旧配置。
 
-确认安装后再次完整发现，下载前还核身份/hash；只创建缺失的标准协议。Manager普通install自检及daemon-reload/enable--now仅发生于未来用户明确确认的新安装任务，非已有节点读取。安装输出不回传凭据日志；结束后重新只读采集真实unit/config/内核身份，不能仅靠成功文字报成功；失败不自动重试、升级或接管自定义第二实例。
+新布局以name恰好为ss/anytls判断受管入站是否已安装（inactive/failed也算）；附加入站照常导出，但不替代受管入站。存在任何旧布局Kat单元时不发起安装，提示先在机器上执行 `bash kat.sh migrate`，GUKO不执行迁移。
 
-本版发布验证使用离线回归与隔离构建；不运行真实流媒体扫描/测速跑分/代理安装或TG测试。公开发布不自动切换运营实例。
+确认安装后再次完整发现，下载前还核身份/hash；只调用固定Manager的 `install ss|anytls`。新布局仅追加缺失受管入站并热重载；无kat.service时Manager才创建服务并启动。安装输出不回传凭据日志；结束后重新只读采集真实unit/config/内核身份，确认新受管入站出现，原有全部入站、顶层全局配置和已有TLS/SNI标记未改变；不能仅靠成功文字报成功，失败不自动重试、升级或接管自定义第二实例。
 
-## v0.7.8 正式对应源
+Manager v0.2.0定版后，由维护者在 `tool_sources.py` 一起填写 `KAT_MANAGER_COMMIT`（40位小写hex）和 `KAT_MANAGER_SHA256` 的kat.sh/kat_manager.py/kat_config.py三个64位SHA256。当前留空，因此安装入口提示「Kat-Manager 新版尚未发布」，不会下载main；查看不受影响。三个文件在GUKO下载时及远端执行前分别核hash。`tests/test_tool_sources.py` 覆盖空/部分pin、固定commit和逐文件hash不符拒绝；`tests/test_kat_task.py` 验证未发布时不进入安装前置检查/下载。
 
-正式发行后，完整源和SHA256SUMS：https://github.com/shui1iao/GUKO/releases/tag/v0.7.8 。公共镜像为ghcr.io/shui1iao/guko:v0.7.8（amd64/arm64）；org.opencontainers.image.revision标准确提交。源附件guko-v0.7.8-source.zip为本镜像对应源，非旧tag或私有local归档。动态工具的同次发行完整源仍单独随tool_source提供。MIT/AGPL及第三方义务见NOTICE-STREAM.md。
+本次本地验证仅离线回归（已有镜像隔离运行）；不构建/发布镜像，不运行真实流媒体扫描/测速跑分/代理安装或TG测试。公开发布不自动切换运营实例。
+
+## v0.7.9 正式对应源
+
+正式发行后，完整源和SHA256SUMS：https://github.com/shui1iao/GUKO/releases/tag/v0.7.9 。公共镜像为ghcr.io/shui1iao/guko:v0.7.9（amd64/arm64）；org.opencontainers.image.revision标准确提交。源附件guko-v0.7.9-source.zip为本镜像对应源，非旧tag或私有local归档。动态工具的同次发行完整源仍单独随tool_source提供。MIT/AGPL及第三方义务见NOTICE-STREAM.md。

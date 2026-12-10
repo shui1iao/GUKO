@@ -14,21 +14,21 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock,patch
-from test_kat_proxy import fixture,frame,k,ROOT
+from test_kat_proxy import fixture,consolidated_fixture,named_inbound,manager_pins,frame,encode,k,ROOT
 os.environ.setdefault('BOT_TOKEN','123456:test-token');os.environ.setdefault('ALLOWED_USERS','1')
 spec=importlib.util.spec_from_file_location('kat_task_actual_bot',ROOT/'telegram-bot/bot.py')
 bot=importlib.util.module_from_spec(spec);spec.loader.exec_module(bot)
 SERVER={'id':'offline-kat','name':'OFFLINE','host':'example.invalid'}
 
 def state(kind='anytls'):
-    plan,packet,_=fixture(kind);nodes=k.parse_nodes(kind,plan,frame(packet));return plan,nodes
+    plan,packet,_=consolidated_fixture();nodes=k.parse_nodes(kind,plan,frame(packet));return plan,nodes
 
 def absent(kind='ss'):
-    other='anytls' if kind=='ss' else 'ss';plan,packet,_=fixture(other)
+    other='anytls' if kind=='ss' else 'ss';plan,packet,_=consolidated_fixture([named_inbound(other)])
     return plan,k.parse_nodes(kind,plan,frame(packet))
 
 def source():
-    return {'repository':'shui1iao/Kat-Manager','commit':'b'*40,'version':'0.1.1',
+    return {'repository':'shui1iao/Kat-Manager','commit':'b'*40,'version':'0.2.0',
             'files':{n:{'url':'https://raw.githubusercontent.com/shui1iao/Kat-Manager/'+'b'*40+'/'+n,'sha256':'c'*64} for n in ('kat.sh','kat_manager.py','kat_config.py')},
             'server':{'mode':'reuse','version':'0.7.1','sha256':'a'*64}}
 
@@ -39,6 +39,7 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.dict(bot.JOBS,{'job':{}},clear=True))
         self.stack.enter_context(patch.dict(bot.KAT_INSTALL_CONFIRMATIONS,{},clear=True))
         self.stack.enter_context(patch.object(bot,'finish_job'))
+        self.stack.enter_context(manager_pins())
         self.stack.enter_context(patch.object(bot,'kind_result_dir',return_value=Path(self.temp.name)))
     async def asyncTearDown(self):self.stack.close();self.temp.cleanup()
     async def ticket(self,kind='ss'):
@@ -105,13 +106,78 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         recovered=''.join(html.unescape(c.args[1][5:-6]) for c in self.api.send_message.call_args_list)
         self.assertEqual(recovered,value+'\n')
 
+    async def test_old_layout_never_offers_or_starts_install_and_explains_migrate(self):
+        plan, packet, _ = fixture('anytls', state='inactive')
+        old = plan, k.parse_nodes('ss', plan, frame(packet))
+        token = await self.ticket()
+        bot.KAT_INSTALL_CONFIRMATIONS.pop(token)
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=old)), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'view', 11, None)
+        self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
+        self.assertIn('bash kat.sh migrate', bot.JOBS['job']['log'])
+        token = await self.ticket()
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=old)), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
+        remote.assert_not_awaited(); resolve.assert_not_awaited()
+        self.assertIn('bash kat.sh migrate', bot.JOBS['job']['log'])
+
+    async def test_unpublished_pin_refuses_before_preflight_or_source_resolution(self):
+        token = await self.ticket()
+        with patch.object(bot.tool_sources, 'KAT_MANAGER_COMMIT', ''), patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=absent())), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
+        remote.assert_not_awaited(); resolve.assert_not_awaited()
+        self.assertIn('新版尚未发布', bot.JOBS['job']['log'])
+        self.assertEqual(bot.JOBS['job']['status'], 'failed')
+
+    async def test_additional_nodes_do_not_hide_missing_managed_name(self):
+        plan, packet, _ = consolidated_fixture([named_inbound('ss', 'ss-extra')])
+        extra = plan, k.parse_nodes('ss', plan, frame(packet))
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(return_value=extra)), patch.object(bot, 'resolve_tool', AsyncMock()) as resolve, patch.object(bot, 'kat_transport', AsyncMock()) as remote:
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'view', 11, None)
+        remote.assert_not_awaited(); resolve.assert_not_awaited()
+        self.assertEqual(len(bot.KAT_INSTALL_CONFIRMATIONS), 1)
+        self.assertIn('ss-extra', bot.JOBS['job']['log'])
+
+    async def test_confirmed_install_adds_managed_inbound_beside_additional_nodes(self):
+        for kind in k.KINDS:
+            with self.subTest(kind=kind):
+                bot.JOBS['job'] = {}
+                token = await self.ticket(kind)
+                entries = [named_inbound(kind, kind + '-extra', 9443)]
+                before, packet, _ = consolidated_fixture(entries)
+                prior = before, k.parse_nodes(kind, before, frame(packet))
+                after, packet, _ = consolidated_fixture(entries + [named_inbound(kind)])
+                post = after, k.parse_nodes(kind, after, frame(packet))
+                async def resolve(jid, *args):
+                    bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
+                with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, 'GUKO_KAT_INSTALL_RC:0\n')])) as remote:
+                    await bot.run_kat_task(self.api, 7, SERVER, 'job', kind, 'kat-confirmed', 11, token)
+                self.assertEqual(bot.JOBS['job']['status'], 'done')
+                self.assertIn('install ' + kind, remote.await_args_list[1].args[1])
+                self.assertEqual(len(bot.JOBS['job']['proxy_snapshot']['instances']), 2)
+
+    async def test_post_install_rejects_changes_to_other_inbounds(self):
+        token = await self.ticket()
+        after, packet, configs = consolidated_fixture()
+        configs[k.CONFIG]['inbounds'][0]['anytls']['password'] = 'changed-secret'
+        packet['config', k.CONFIG] = encode(configs[k.CONFIG])
+        post = after, k.parse_nodes('ss', after, frame(packet))
+        async def resolve(jid, *args):
+            bot.JOBS[jid]['tool_source'] = source(); return bot.JOBS[jid]['tool_source']
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[absent(), absent(), post])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (0, 'GUKO_KAT_INSTALL_RC:0\n')])):
+            await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
+        self.assertEqual(bot.JOBS['job']['status'], 'failed')
+        self.assertIn('其它Kat入站', bot.JOBS['job']['log'])
+        self.assertNotIn('changed-secret', bot.JOBS['job']['log'])
+
+
 class KatSentinelShellTest(unittest.TestCase):
     def test_final_snapshot_guard_runs_before_any_download(self):
         p,_=absent();p['digest']='0'*64
         # Only replace the discovery source with a bounded sentinel; execute the
         # real generated final compare before real shell_download instructions.
         shell="bad(){ exit 23; }; discover(){ printf 'changed\\n'; }; curl(){ echo DOWNLOAD-MUST-NOT-RUN; exit 90; };"
-        with patch.object(k,'SHELL',shell),patch.object(k,'PREFLIGHT',''):
+        with manager_pins(),patch.object(k,'SHELL',shell),patch.object(k,'PREFLIGHT',''):
             cmd=k.install_command('ss','example.invalid','443',p,source())
         result=subprocess.run(['sh','-c',cmd],capture_output=True,text=True)
         self.assertEqual(result.returncode,23);self.assertNotIn('DOWNLOAD',result.stdout)

@@ -80,8 +80,9 @@ class RuntimeCapabilityTest(unittest.TestCase):
                 for n,b in bodies.items():(root/n).write_bytes(b)
                 self.fakecurl(root)
                 meta=lambda n:{'url':f'https://raw.githubusercontent.com/shui1iao/Kat-Manager/{SHA}/{n}','sha256':hashlib.sha256(bodies[n]).hexdigest()}
-                source={'files':{n:meta(n) for n in ('kat.sh','kat_manager.py','kat_config.py')},'server':{'mode':'new','version':'v99.12.34','sha256':meta('core')['sha256'],'binary':meta('core')}}
-                command=k.install_command('ss','example.invalid','',{'paths':[],'config_hashes':{},'digest':'a'*64},source)
+                source={'commit':SHA,'files':{n:meta(n) for n in ('kat.sh','kat_manager.py','kat_config.py')},'server':{'mode':'new','version':'v99.12.34','sha256':meta('core')['sha256'],'binary':meta('core')}}
+                with patch.object(t,'KAT_MANAGER_COMMIT',SHA),patch.object(t,'KAT_MANAGER_SHA256',{n:meta(n)['sha256'] for n in source['files']}):
+                    command=k.install_command('ss','example.invalid','',{'layout':'absent','paths':[],'config_hashes':{},'digest':'a'*64},source)
                 tail='umask 077; work='+command.split('umask 077; work=',1)[1]
                 result=subprocess.run(['sh','-c',tail],capture_output=True,env=self.environment(root,marker),timeout=10)
                 self.assertEqual(result.returncode,0 if compatible else 65,result.stderr);self.assertEqual(marker.exists(),compatible);self.assertNotIn(b'usage:',result.stdout)

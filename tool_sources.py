@@ -60,7 +60,7 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
 def fetch(url, limit=4 * 1024 * 1024, *, hosts=OFFICIAL_HOSTS):
     _url(url, hosts)
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'GUKO/0.7.0',
+        req = urllib.request.Request(url, headers={'User-Agent': 'GUKO/0.7.9',
                                                    'Cache-Control': 'no-cache'})
         with urllib.request.build_opener(_Redirect(hosts)).open(req, timeout=60) as response:
             final = _url(response.geturl(), hosts)
@@ -338,18 +338,41 @@ def valid_core_version(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) is not None
 
 
-def kat_install_source(existing_core=None):
-    """Called ONLY after a user-confirmed install and a clean Kat snapshot.
+# Fill these FOUR values together from the finalized Kat-Manager v0.2.0 commit.
+# Empty/invalid pins disable installation; NEVER resolve main or a moving tag.
+KAT_MANAGER_COMMIT = 'd015af72ca48afdd23f5f656a177358bcee816e7'
+KAT_MANAGER_SHA256 = {'kat.sh': '69f79b338e8603bef37c5ee9ee483792aeef3531b6caaaacf890fa9dd3981da2',
+                      'kat_manager.py': '5a3134a209b3de8b89ed0854634a511e6c68999b794759ccc0c56f6b8a6c635a',
+                      'kat_config.py': 'b4800db900139d4a0cd62ac715f9c3403a699ce19999438459295f3c65ac4653'}
 
-    Current official main, not the older same-labelled v0.1.1 tag. Freeze all
-    helpers as one set. Existing shared cores are never updated.
-    """
+
+def kat_manager_pin():
+    if (not isinstance(KAT_MANAGER_COMMIT, str) or not re.fullmatch(r'[0-9a-f]{40}', KAT_MANAGER_COMMIT)
+            or set(KAT_MANAGER_SHA256) != {'kat.sh', 'kat_manager.py', 'kat_config.py'}
+            or any(not isinstance(v, str) or not re.fullmatch(HEX, v) for v in KAT_MANAGER_SHA256.values())):
+        raise SourceError('Kat-Manager 新版尚未发布或固定pin未完整填写，已拒绝安装。')
+    return KAT_MANAGER_COMMIT, dict(KAT_MANAGER_SHA256)
+
+
+def validate_kat_source(source):
+    commit, hashes = kat_manager_pin()
+    base = 'https://raw.githubusercontent.com/shui1iao/Kat-Manager/' + commit + '/'
+    if (source.get('commit') != commit or set(source.get('files', {})) != set(hashes)
+            or any(source['files'][name].get('url') != base + name
+                   or source['files'][name].get('sha256') != digest for name, digest in hashes.items())):
+        raise SourceError('Kat-Manager组件与固定pin不一致，已停止。')
+
+
+def kat_install_source(existing_core=None):
+    """Only the finalized, explicitly pinned Manager; never upgrade a core."""
+    commit, hashes = kat_manager_pin()
     repo = 'shui1iao/Kat-Manager'
-    commit = commit_for(repo, 'main')
     base = 'https://raw.githubusercontent.com/' + repo + '/' + commit
     files, bodies = {}, {}
     for name in ('kat.sh', 'kat_manager.py', 'kat_config.py'):
         body, _ = fetch(base + '/' + name, 1024 * 1024)
+        if hashlib.sha256(body).hexdigest() != hashes[name]:
+            raise SourceError('Kat-Manager组件SHA256与固定pin不一致，已停止。')
         try:
             text = body.decode('utf-8')
         except UnicodeError:
@@ -357,8 +380,8 @@ def kat_install_source(existing_core=None):
         if '\x00' in text:
             raise SourceError('Kat-Manager组件内容不兼容，已停止。')
         bodies[name] = text
-        files[name] = {'url': base + '/' + name, 'sha256': hashlib.sha256(body).hexdigest(),
-                       'download_cache': False, 'integrity': 'official HTTPS fixed commit; content identity, not signature'}
+        files[name] = {'url': base + '/' + name, 'sha256': hashes[name],
+                       'download_cache': False, 'integrity': 'official HTTPS pinned commit and SHA256; content identity, not signature'}
     # Files are frozen at ONE authoritative commit, each hash verified on the
     # target. Implementation tokens/helper variable spelling are not an API.
     # Required install flags are checked by the actual manager --help parser
