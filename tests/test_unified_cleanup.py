@@ -64,6 +64,32 @@ class NativeCleanupTest(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_stops_only_owned_native_child_and_removes_temp(self):
         await self.local_run(timeout=True)
 
+    async def test_empty_exception_and_nonzero_cleanup_are_never_silently_dropped(self):
+        for failure in (False, True):
+            for cleanup in (asyncio.TimeoutError(), 66):
+                async def runner(args, **kwargs):
+                    cmd = args[-1]
+                    if cmd == 'LC_ALL=C uname -m':
+                        return 0, 'amd64', ''
+                    if 'cat > "$work/probe"' in cmd:
+                        if failure:
+                            raise RuntimeError('execution')
+                        return 1, 'complete-report', ''
+                    if isinstance(cleanup, Exception):
+                        raise cleanup
+                    return cleanup, '', ''
+                with self.subTest(failure=failure,cleanup=cleanup), patch.object(s.tool_sources,'stream_source',return_value=(b'fixture',{'binary':{'sha256':hashlib.sha256(b'fixture').hexdigest()}})):
+                    request = s.remote_run({},lambda server,cmd,**kw:['stub',cmd],lambda server:None,runner=runner)
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError,'execution') as raised:
+                            await request
+                        error = raised.exception.supplement_cleanup_error
+                    else:
+                        code, report, _, error = await request
+                        self.assertEqual((code,report),(1,'complete-report'))
+                    self.assertIn('TimeoutError' if isinstance(cleanup,Exception) else 'exit 66',error)
+                    self.assertIn('/tmp/guko-unified.',error)
+
     async def test_cleanup_error_does_not_discard_complete_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);(root/'service-unlock_linux_amd64').write_bytes(b'fixture')

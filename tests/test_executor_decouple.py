@@ -82,12 +82,16 @@ class RawReportFallback(unittest.IsolatedAsyncioTestCase):
     async def test_new_title_and_layout_output_not_lost_for_ipq_tcp_nq(self):
         output='Future title; new geography / new layout\n'+('<Future>& payload\n'*800)
         for kind in ('ipq','tcpq','nq'):
+            if kind == 'nq':
+                output += 'GUKO_NQ_RESULTS=15\n'  # verified files, unknown display layout
             api=SimpleNamespace(send_message=AsyncMock(),send_photo=AsyncMock())
             with self.subTest(kind=kind),tempfile.TemporaryDirectory() as td,patch.dict(bot.JOBS,{'j':{'kind':kind}},clear=True),patch.object(bot,'kind_result_dir',return_value=Path(td)),patch.object(bot,'finish_job'),patch.object(bot,'resolve_tool',new=AsyncMock(return_value={})),patch.object(bot,'run_subprocess',new=AsyncMock(return_value=(0,output))),patch.object(bot,'run_until_report',new=AsyncMock(return_value=(0,output,None))),patch.object(bot,'tcpquality_remote_command',return_value='MOCK'),patch.object(bot,'ipquality_remote_command',return_value='MOCK'),patch.object(bot,'nodequality_remote_command',return_value='MOCK'):
                 if kind=='ipq':await bot.run_ip_quality_task(api,1,{'id':'s','name':'MOCK','host':'example.invalid'},'j')
                 elif kind=='tcpq':await bot.run_tcpquality_task(api,1,{'id':'s','name':'MOCK','host':'example.invalid'},'j')
                 else:await bot.run_nq_task(api,1,{'id':'s','name':'MOCK','host':'example.invalid'},'j',15)
-                job=bot.JOBS['j'];self.assertEqual(job['status'],'done');self.assertIn('extraction_error',job);self.assertEqual(Path(job['raw_path']).read_text(),output)
+                # Unknown presentation must be relayed, but only NQ supplied
+                # independent completion evidence for this fixture.
+                job=bot.JOBS['j'];self.assertEqual(job['status'],'done' if kind=='nq' else 'failed');self.assertIn('extraction_error',job);self.assertEqual(Path(job['raw_path']).read_text(),output)
                 recovered=''.join(html.unescape(m.args[1][5:-6]) for m in api.send_message.await_args_list if m.args[1].startswith('<pre>'))
                 self.assertEqual(recovered,output);self.assertGreater(api.send_message.await_count,3)
     async def test_true_execution_failure_not_success_while_original_is_preserved(self):
@@ -100,6 +104,7 @@ class RawReportFallback(unittest.IsolatedAsyncioTestCase):
         cn_out=f'报告链接：https://Report.Check.Place/hardware/WN8JEZA2V.svg\n测试完成，点击查看你的结果链接： {nq_url}\n\n\x1b[1;32m安装后清理\x1b[0m\n\x1b[1;32m清理中，请稍后。\x1b[0m\n'
         en_out=f'Report: {nq_url}\nClean Up after Installation\nCleaning, please wait a moment.\n'
         for label,out in (('cn',cn_out),('en',en_out)):
+            out = 'GUKO_NQ_RESULTS=15\n' + out
             api=SimpleNamespace(send_message=AsyncMock(),send_photo=AsyncMock())
             with self.subTest(label=label),tempfile.TemporaryDirectory() as td,patch.dict(bot.JOBS,{'j':{'kind':'nq'}},clear=True),patch.object(bot,'kind_result_dir',return_value=Path(td)),patch.object(bot,'finish_job'),patch.object(bot,'resolve_tool',new=AsyncMock(return_value={})),patch.object(bot,'run_subprocess',new=AsyncMock(return_value=(1,out))),patch.object(bot,'nodequality_remote_command',return_value='MOCK'):
                 await bot.run_nq_task(api,1,{'id':'s','name':'MOCK','host':'example.invalid'},'j',15)
@@ -115,6 +120,29 @@ class RawReportFallback(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(negative=label):
                 self.assertFalse(bot.nodequality_post_cleanup_exit_1(code,out,nq=bot.nodequality_url(out)))
+    async def test_nq_empty_and_partial_reports_never_succeed_even_with_cleanup_url(self):
+        link = 'https://nodequality.com/r/' + 'a' * 32
+        for prefix, code, reason in [
+            ('bash: line 2: syntax error near unexpected token\n<?xml version="1.0"?>', 1, '错误页面'),
+            ('GUKO_NQ_RESULTS=0', 0, '缺少有效结果'),
+            ('GUKO_NQ_RESULTS=7', 1, '回程'),
+            ('GUKO_NQ_DOWNLOAD=swap', 65, 'swap'),
+            ('GUKO_NQ_INVALID=hardware', 65, 'hardware'),
+            ('', 1, '无法核实'),
+        ]:
+            out = f'{prefix}\n{link}\n安装后清理\n'
+            api = SimpleNamespace(send_message=AsyncMock(), send_photo=AsyncMock())
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as td, \
+                    patch.dict(bot.JOBS, {'j': {'kind':'nq'}}, clear=True), \
+                    patch.object(bot, 'kind_result_dir', return_value=Path(td)), \
+                    patch.object(bot, 'finish_job'), patch.object(bot, 'resolve_tool', new=AsyncMock(return_value={})), \
+                    patch.object(bot, 'run_subprocess', new=AsyncMock(return_value=(code, out))), \
+                    patch.object(bot, 'nodequality_remote_command', return_value='MOCK'):
+                await bot.run_nq_task(api, 1, {'id':'s','name':'MOCK','host':'example.invalid'}, 'j', 15)
+                self.assertEqual(bot.JOBS['j']['status'], 'failed')
+                self.assertIn(reason, api.send_message.await_args.args[1])
+                self.assertEqual(Path(bot.JOBS['j']['raw_path']).read_text(), out)
+
     def test_current_nq_stdout_preserves_each_original_selected_report_without_patch(self):
         first='\r'+'#'*40+'\n\x1b[32mIP质量体检报告\x1b[0m\nnew region field\nhttps://Report.Check.Place/ip/AAA.svg'
         second='\r'+'#'*40+'\n\x1b[33m网络质量体检报告\x1b[0m\nnew rows\nhttps://Report.Check.Place/net/BBB.svg'

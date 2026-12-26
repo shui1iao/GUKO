@@ -80,8 +80,9 @@ and system Chromium plus the same installed fallback fonts as the audited image.
   other kinds also exclude box/block and Braille ranges.
 - Fits viewport **before** labeling; asserts geometry and label padding both
   before/after screenshot. Never crops or silently changes approved appearance.
-- Telegram limits: output <=10,000,000 bytes, width+height <=10,000, aspect ratio
-  <=20. Extreme reports fail clearly rather than being cropped/rescaled.
+- Resource limits only: edge <=16384 px, <=80 megapixels, output <=40 MiB. Larger
+  reports fail clearly rather than being cropped/rescaled. Telegram photo limits
+  are handled later by the bot, which scales the photo or sends a document.
 - Browser HTTP routes and WebSockets are blocked; service workers/downloads are
   disabled. CSP allows only nonce-authorized local runtime, inline terminal CSS
   and data fonts; no network, frames, objects or executable report markup.
@@ -111,6 +112,6 @@ node --test telegram-bot/tests/test_render_ansi*.js
 Initial RED: missing production renderer assertion failed. Synthetic coverage
 includes SGR/truecolor/bold/italic/CJK/combining characters, CR/backspace, literal
 HTML/OSC links, actual CSP enforcement, span geometry, graph exclusions,
-empty/oversized/invalid UTF-8 input, row/column/Telegram limits, missing font and
+empty/oversized/invalid UTF-8 input, row/column/resource limits, missing font and
 resource tampering. Private acceptance matched all four PNG SHA-256 values and
 all dimensions exactly; independent pixel comparison found zero differing pixels.

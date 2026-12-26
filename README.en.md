@@ -1,14 +1,3 @@
-## v0.7.9 — Kat built-in management
-
-Kat SS/AnyTLS read a single `kat.service` / `/etc/kat/config.json`, including
-additional named inbounds, while retaining legacy read-only support. Mixed layouts
-fail closed. New installation uses Kat-Server ≥0.9.0 built-in `kat manage`, validated
-by actual capabilities rather than a version allowlist. Remote Python is not required.
-
-每次新任务仍查官方最新、冻结同次资产与源码/hash；普通版本/检测项/地区字段/标题与布局变化不再依赖GUKO白名单或业务复刻。Stream接受稳定`guko-unified-v1` machine信封，安全渲染原terminal并保存原JSON，不重算结论/Unknown/国家。其它工具保必要CLI/报告安全，提取失败完整原文兜底；Kat按受支持配置shape和真实CLI而非普通版本门禁，所有TLS/确认/竞态/不能升级已有核边界保。GB5仍5系，无法确认官方latest5则停。详细逐入口表见[EXECUTOR.md](EXECUTOR.md)。
-
-Ordinary upstream versions/catalogues/layouts no longer need a bot adapter. Actual execution/transport protocol or safety failures still stop, never reuse an older release. Original reports/history/source offers are retained. New stream jobs request `--machine --family 4 --timeout 6 --workers 4` for whole-report IPv4, without adding family/region menus. Publication requires the official Service Unlock v0.5.13 supporting `--family`; v0.5.12 does not support it, and there is no `--extra-family` or legacy-stack fallback. Publishing is **not** deployment and does not switch any running instance.
-
 # GUKO
 
 [![Docker Image](https://img.shields.io/badge/ghcr.io-guko-blue?logo=docker)](https://github.com/shui1iao/GUKO/pkgs/container/guko)
@@ -47,57 +36,21 @@ Two deployment methods are available. **Docker Compose is recommended**.
 ### Method 1: Docker Compose (recommended, no git clone)
 
 ```bash
-mkdir -p guko/keys guko/media guko/results guko/tmp
-cd guko
-
-curl -Lo docker-compose.yml https://github.com/shui1iao/GUKO/releases/latest/download/docker-compose.example.yml
-
-cat > .env <<'EOF'
-BOT_TOKEN=replace-me
-ALLOWED_USERS=123456789
-ADMIN_USERS=123456789
-DATA_DIR=/data
-GUKO_INV=/data/servers.json
-MEDIA_DIR=/data/media
-TMP_DIR=/data/tmp
-KEYS_DIR=/data/keys
-GUKO_DEFAULT_USER=root
-GUKO_DEFAULT_PORT=22
-GUKO_DEFAULT_KEY=/data/keys/id_ed25519
-# Optional: prefer Kulin/Komari panel GeoIP results for region detection
-KULIN_BASE_URL=
-KULIN_USERNAME=
-KULIN_PASSWORD=
-KULIN_API_CACHE_TTL=300
-ENABLE_BGP=true
-ENABLE_IPPURE=true
-ENABLE_IPQ=true
-ENABLE_NQ=true
-ENABLE_TCPQ=true
-ENABLE_GB5=true
-ENABLE_STREAM=true
-ENABLE_NEXTTRACE=true
-ALLOW_INSECURE_STARTUP=false
-EOF
-
-cat > servers.json <<'EOF'
-{
-  "defaults": {
-    "ssh": {
-      "user": "root",
-      "port": 22,
-      "key": "/data/keys/id_ed25519"
-    }
-  },
-  "servers": []
-}
-EOF
+mkdir -p guko && cd guko
+base=https://github.com/shui1iao/GUKO/releases/latest/download
+curl -fL --remote-name-all "$base/install.sh" "$base/default.env.example" "$base/docker-compose.example.yml"
+cp docker-compose.example.yml docker-compose.yml
+bash install.sh
 
 nano .env
 docker compose pull
 docker compose up -d
 docker compose logs -f
 ```
+
+`install.sh` only creates missing files and directories. It never overwrites or moves anything and can be run again. If you use SSH keys, put the private key in `data/keys/` (default name `id_ed25519`).
+
+> Already running GUKO? The older directory layout is still supported. Go to [Upgrade](#upgrade) and do not switch to this Compose file.
 
 `docker-compose.yml` explicitly sets `name: guko`, so Docker / DockUP and other management panels show the project as `guko` instead of deriving a random name from the deployment directory.
 
@@ -117,20 +70,19 @@ After startup, send `/addserver` to the Bot to add your first server.
 ```bash
 git clone https://github.com/shui1iao/GUKO.git
 cd GUKO
-cp .env.example .env
-cp servers.example.json servers.json
-mkdir -p keys media tmp
+make init
 nano .env
-docker build -f telegram-bot/Dockerfile -t guko:local .
-docker run -d --name guko-bot --restart unless-stopped \
-  --env-file .env \
-  -v ./servers.json:/data/servers.json \
-  -v ./keys:/data/keys \
-  -v ./media:/data/media \
-  -v ./tmp:/data/tmp \
-  guko:local
-docker logs -f guko-bot
+make up
+make logs
 ```
+
+`make up` builds `guko:local` from this checkout and runs it. It never pulls or runs the released image. To build only, use `make build`, which is the same as:
+
+```bash
+docker build -f telegram-bot/Dockerfile -t guko:local .
+```
+
+Local builds need no extra arguments; the version comes from `version.txt`.
 
 ---
 
@@ -175,7 +127,9 @@ Then the Bot will ask for the login method:
 - **Use existing key path**: Send a path such as `/data/keys/id_ed25519`.
 - **Upload / paste a new private key**: Send SSH private key text, or upload a private key file. The Bot saves it to `/data/keys/`, sets permission to `600`, and tries an SSH login test.
 - **Use password**: Send SSH password. The Bot saves the config and tries a login test.
-- **Save only, skip test**: Only write the server record. You can add authentication later.
+- **Skip the login test**: Saves the server without a login test. The Bot still connects once over SSH to detect IPv6.
+
+A missing port or user is inherited from the defaults.
 
 After adding, test with buttons or commands:
 
@@ -186,14 +140,20 @@ After adding, test with buttons or commands:
 
 The server detail page also supports **Edit** and **Delete**. Delete requires confirmation and only removes local Bot configuration; it does not touch the remote machine.
 
+- Existing server IDs never change. New servers get IDs that are never reused, so old buttons cannot reach a server added later.
+- A new server whose name, alias, ID, or SSH address and port conflicts with an existing one is rejected. It is never merged or overwritten. Use **Edit** to change an existing server.
+- An add operation is valid for 10 minutes and only for the user who started it.
+
 #### Batch import
 
 Choose **Batch import**. The Bot will ask:
 
 1. Whether all servers use the same SSH port, or each line includes its own port.
-2. Whether all servers use the same key, same password, per-line auth, or import without testing.
+2. Whether all servers use the same key, same password, per-line auth, or no login test.
 
-Common batch format:
+The batch is saved as a whole: if any line is invalid or conflicts with an existing server, nothing is written. Quote fields that contain spaces.
+
+With a shared port, do not write a port on each line:
 
 ```text
 hk-01 203.0.113.10 root
@@ -220,53 +180,37 @@ jp-01 203.0.113.20 2222 debian password:your-password
 
 ### Commands
 
-- `/start` — Open GUKO dashboard
+- `/start`, `/help` — Open the GUKO dashboard
 - `/list` — Show server list
-- `/status` — Show overview status
-- `/addserver` — Add / batch import servers
-- `/testssh <name/IP/ID/alias>` — Test SSH for one server
-- `/testall` — Batch test SSH
-- `/exportconfig` — Export sanitized config
+- `/status` — Show overview
+- `/addserver` — Add / batch import servers (admin)
+- `/testssh <name/IP/ID/alias>` — Test SSH for one server (admin)
+- `/testall` — Batch test SSH (admin)
+- `/exportconfig` — Export sanitized config (admin)
 - `/info <name/IP/ID/alias>` — Show single-server details
-- `/health` — Read-only health check
 - `/jobs` — Show background jobs
+- `/history <name/IP/ID/alias>` — Show test history
 - `/ip <IPv4 or domain>` — IPPure / BGP tools
-- `/nexttrace <server> <target>` — Route tracing
+- `/nexttrace <server> [target]` — Route tracing; the default target is `1.1.1.1`
+- `/version` — Show the version
+
+Exact names win. A partial name works only when it identifies exactly one server; if several match, the result is "not found", so use the ID instead.
+
+### "Button expired" messages
+
+Buttons expire after 24 hours. They also stop working after the Bot restarts, or after a server's name, address, port, or user changes, so an old message cannot act on the wrong machine. Send `/list` to open a new panel.
 
 ---
 
 ## ⚙️ Configuration
 
-`.env` example:
-
-```env
-BOT_TOKEN=replace-me
-ALLOWED_USERS=123456789
-ADMIN_USERS=123456789
-DATA_DIR=/data
-GUKO_INV=/data/servers.json
-MEDIA_DIR=/data/media
-TMP_DIR=/data/tmp
-KEYS_DIR=/data/keys
-GUKO_DEFAULT_USER=root
-GUKO_DEFAULT_PORT=22
-GUKO_DEFAULT_KEY=/data/keys/id_ed25519
-ENABLE_BGP=true
-ENABLE_IPPURE=true
-ENABLE_IPQ=true
-ENABLE_NQ=true
-ENABLE_TCPQ=true
-ENABLE_GB5=true
-ENABLE_STREAM=true
-ENABLE_NEXTTRACE=true
-ALLOW_INSECURE_STARTUP=false
-```
+See [.env.example](.env.example) for a full example. Only `BOT_TOKEN` and `ALLOWED_USERS` are required.
 
 | Variable | Required | Default | Description |
 |---|---:|---|---|
 | `BOT_TOKEN` | Yes | - | Telegram Bot Token |
 | `ALLOWED_USERS` | Yes | - | Allowed Telegram numeric user IDs, comma-separated |
-| `ADMIN_USERS` | No | `ALLOWED_USERS` | Admin IDs; can add / delete servers and use high-risk features |
+| `ADMIN_USERS` | No | `ALLOWED_USERS` | Admin IDs; can add, edit, delete, and test servers. They must also be in `ALLOWED_USERS` |
 | `DATA_DIR` | No | `/data` | Container data directory |
 | `GUKO_INV` | No | `/data/servers.json` | Server inventory path |
 | `MEDIA_DIR` | No | `/data/media` | Image and report output directory |
@@ -283,29 +227,69 @@ ALLOW_INSECURE_STARTUP=false
 | `ENABLE_GB5` | No | `true` | Enable GB5 feature |
 | `ENABLE_STREAM` | No | `true` | Enable streaming unlock checks |
 | `ENABLE_NEXTTRACE` | No | `true` | Enable NextTrace |
-| `BGP_FETCH` | No | `/data/tools/bgp_fetch.py` | BGP image helper script path |
-| `IPPURE_DOWNLOAD` | No | `/data/tools/download_ippure.js` | IPPure download script path |
+| `ENABLE_SS` | No | `true` | Enable Kat SS view / confirmed install |
+| `ENABLE_ANYTLS` | No | `true` | Enable Kat AnyTLS view / confirmed install |
+| `ENABLE_SNELL` | No | `true` | Enable Snell |
+| `HISTORY_JSON` | No | `/data/history.json` | Test history file |
+| `RESULTS_DIR` | No | `/data/results` | Original output and images of each job |
+| `HISTORY_LIMIT` | No | `500` | Number of new history records to keep; records from before the upgrade and the latest complete results are not affected |
+| `GUKO_MAX_RUNNING_JOBS` | No | `16` | Maximum number of background jobs running at once |
+| `GUKO_STORAGE_WARN_MIB` | No | `0` | Storage warning threshold in MiB; `0` disables it |
+| `GUKO_RESULT_RETENTION_DAYS` | No | `0` | Days before result files are cleaned up; `0` keeps them |
+| `GUKO_BACKUP_RETENTION_DAYS` | No | `0` | Days before inventory backups are cleaned up; `0` keeps them |
+| `CHECKPLACE_TERMINAL_FONT` | No | `/data/fonts/xyBarNQ.ttf` | Font for IP quality / NodeQuality images, see [Fonts](#fonts) |
+| `GUKO_IMAGE` | No | `ghcr.io/shui1iao/guko:latest` | Image used by Compose; can be pinned to a version |
+| `GUKO_SOURCE_URL` | No | built into the image | Source URL to offer when you deploy a modified version |
+| `BGP_FETCH` | No | `/app/tools/bgp_fetch.py` in the image | BGP image helper script path |
+| `IPPURE_DOWNLOAD` | No | `/app/tools/download_ippure.js` in the image | IPPure download script path |
 | `ALLOW_INSECURE_STARTUP` | No | `false` | Skip security startup checks for development / migration |
 
 > `BOT_TOKEN` and `ALLOWED_USERS` are required. Do not commit real `.env` files.
+
+**Feature switches**: when an `ENABLE_*` variable is `false`, new jobs for that feature are refused from buttons, old buttons, and commands. The entry is not just hidden. Jobs already running are not cancelled. After editing `.env`, run `docker compose up -d` to recreate the container; `restart` does not reload it.
+
+**Version**: the version comes from build information in the image. A `GUKO_VERSION` left in an old `.env` has no effect and can be removed.
 
 ---
 
 ## 🛠 Operations
 
-Persistent data lives in the installation directory:
+### Directory layout
+
+New installs mount one data directory:
 
 ```text
-GUKO/
-├── docker-compose.example.yml
+guko/
+├── docker-compose.yml
 ├── .env
-├── servers.json       # private server inventory
-├── keys/              # SSH private keys
-├── media/             # report images / output files
-└── tmp/               # temporary files
+├── fonts/             # your own fonts (mounted read-only)
+└── data/              # mounted at /data
+    ├── servers.json   # private inventory; backed up to servers.json.bak-* before changes
+    ├── history.json   # test history
+    ├── results/       # results of each job
+    ├── keys/          # SSH private keys
+    ├── media/         # images
+    └── tmp/           # temporary files and SSH host keys (ssh_known_hosts)
 ```
 
-Common commands:
+**The older layout is still supported and needs no migration.** If your Compose file mounts `./servers.json`, `./history.json`, `./keys`, `./media`, `./results`, and `./tmp` separately, keep it. The reference file is [docker-compose.legacy.example.yml](docker-compose.legacy.example.yml).
+
+Notes for the older layout:
+
+- Do not replace your Compose file with the new `docker-compose.example.yml`. It reads `./data` and would not see your existing inventory and history.
+- `history.json` must be a file. If the Bot stops with a history storage error (`历史存储检查失败`), check whether Docker created it as an empty directory. If so, repair it:
+
+  ```bash
+  docker compose down
+  rmdir history.json              # only removes an empty directory
+  printf '[]\n' > history.json
+  docker compose up -d
+  ```
+
+- Keep the `./results` mount. It also holds the list of unfinished jobs and the copy made before each history write (`results/.guko-jobs/`).
+- With single-file mounts, the inventory backups `servers.json.bak-*` exist only inside the container and are lost when it is recreated. Back up `servers.json` yourself.
+
+### Common commands
 
 ```bash
 cd <install-dir>
@@ -315,23 +299,29 @@ docker compose restart
 docker compose down
 ```
 
-Upgrade:
+In a source checkout you can use `make up`, `make logs`, `make restart`, and `make down`. The Makefile picks the layout from the files on disk. To use your own Compose file, add `COMPOSE_YML=docker-compose.yml`.
+
+### Upgrade
+
+Back up `.env`, the inventory, history, and keys first. The steps are the same for both layouts. Keep your current `docker-compose.yml`:
 
 ```bash
 cd <install-dir>
-git pull
 docker compose pull
 docker compose up -d
 ```
 
-Or use Makefile:
+For source deployments, run `git pull && make up`. If you started GUKO directly with the repository's `docker-compose.example.yml`, use `docker-compose.legacy.example.yml` after updating.
 
-```bash
-make up
-make logs
-make restart
-make down
-```
+Buttons in old messages stop working after an upgrade. Send `/list` to open a new panel.
+
+`latest` only moves after the image, source archive, and GitHub Release of the same version are all ready. To pin a version, set `GUKO_IMAGE=ghcr.io/shui1iao/guko:vX.Y.Z` in `.env`; with an older Compose file, change `image:` directly.
+
+### Interrupted jobs and disk space
+
+- When the Bot restarts, unfinished jobs are marked as interrupted. Check the remote state yourself; nothing is retried automatically.
+- If the history file is damaged or unreadable, the Bot refuses to start and keeps the file. It never replaces it with an empty history.
+- No results or backups are deleted by default. If you set retention days, only files created after that are cleaned up. Results still referenced by history and the newest inventory backup are always kept.
 
 ---
 
@@ -345,7 +335,7 @@ It is recommended to put shared defaults under `defaults.ssh`, and only override
     "ssh": {
       "user": "root",
       "port": 22,
-      "key": "~/.ssh/id_ed25519"
+      "key": "/data/keys/id_ed25519"
     }
   },
   "servers": [
@@ -359,7 +349,7 @@ It is recommended to put shared defaults under `defaults.ssh`, and only override
       "ssh": {
         "user": "debian",
         "port": 2222,
-        "key": "~/.ssh/jp_ed25519"
+        "key": "/data/keys/jp_ed25519"
       }
     },
     {
@@ -386,12 +376,17 @@ Legacy format is still supported:
 }
 ```
 
-Test after batch import:
+Key paths are paths inside the container. The running Bot also writes this file, so stop the container before editing it by hand, and keep existing `id` and `guko_id_sequence` fields.
+
+Check it from the command line:
 
 ```bash
-./guko.py list
-./guko.py run hk-01 'hostname'
+docker compose exec guko-bot python /app/guko.py list
+docker compose exec guko-bot python /app/guko.py health
+docker compose exec guko-bot python /app/guko.py run hk-01 'hostname'
 ```
+
+`run` returns the exit code of the remote command. To run `./guko.py` outside the container, set `GUKO_INV` to the inventory path.
 
 You can also export sanitized config from the Bot:
 
@@ -405,11 +400,44 @@ You can also export sanitized config from the Bot:
 
 IPQuality and NodeQuality default to IPv4 only. Add/import detects IPv6 once and persists the address, availability, reason, and timestamp. Menus, selection, and start callbacks read saved state without SSH probes. Saved availability enables dual-stack; saved unavailability hides it with a reason. Actual tests refresh capability within the same SSH invocation. If IPv6 is confirmed disabled or no global address remains, the stale address is cleared and the result explicitly reports missing IPv6 and the updated server state. IPv4 tests can rediscover restored IPv6; SSH/probe command failures, timeouts, and invalid responses never erase known addresses. IPQuality retains both independent reports, including URL-less IPv6 Lite, and preserves partial results on timeout.
 
-GUKO can enable IP quality, NodeQuality, TCPQuality, streaming unlock checks, NextTrace, GB5, BGP images, IPPure images, and other tools as needed. The streaming entry uploads and SHA256-verifies the official latest Service Unlock standalone binary frozen with same-release checksums and full source through existing SSH authentication, then runs it once with default actual-exit-country auto selection. Failure/unmapped country selects global with a reason. Its single-frame PNG and JSON are from one measurement; no legacy RRC/supplement tasks or remote runtime installation. The whole report, native/extra checks and exit-country detection use IPv4 through `--family 4`, requiring official CLI v0.5.13; v0.5.12 is unsupported and there is no `--extra-family` fallback. Complete exit1/Unknown reports are valid, with renderer/storage/delivery errors separate from probe results. Legacy two-image history is retained. TCPQuality is organized into five task-focused entries: carrier quality, return path, international connectivity, carrier speed test, and complete test. Carrier quality and return-path checks support IPv4 or IPv6 when configured; international connectivity uses IPv4 as supported upstream. Speed-test and complete-test entries show a traffic warning and require confirmation to prevent accidental runs. The complete test runs carrier IPv4/IPv6, international connectivity, and carrier speed tests; CERNET checks are excluded. Report-producing modes upload results to `tcpquality.ibsgss.uk`, while return-path mode sends text directly. Related buttons can be disabled with environment variables.
+About each tool:
+
+| Tool | Notes |
+|---|---|
+| IP quality | Completes only after the upstream program exits and a full report is confirmed. A missing report in dual-stack mode is stated clearly. |
+| NodeQuality | Temporary download errors are retried a limited number of times, and component scripts are checked before they run. Each selected component is verified afterwards; missing or unverifiable results are never shown as success. It is not rerun or uploaded again automatically. |
+| TCPQuality | Five entries: carrier quality, return path, international, carrier speed test, and complete test. Entries without a protocol choice start immediately. The speed and complete tests use a lot of traffic. CERNET is not included. |
+| Streaming | Uses the latest official Service Unlock release (v0.5.13 or later). The whole report uses IPv4, and the exit region is detected automatically. |
+| GB5 | Uses the newest Geekbench 5 listed on the official site. If the site requires a Cloudflare check and the list cannot be read, the final version 5.5.1 is downloaded directly from the official CDN. Any other error stops the job. Geekbench 6 is never used. |
+| NextTrace | Uses the latest official release in a temporary directory. Nothing is installed system-wide. |
+| IPPure | Sends the image only after confirming the target, a loaded score, and a hidden IP. |
+| BGP image | Accepts only a complete IPv4 address or domain. A domain is resolved once and that address is used. |
+| Kat SS / AnyTLS | Read-only by default. Installation needs a separate confirmation, see below. |
+| Snell | Shows the configuration, or installs Snell if it is missing. The configuration, port, and version are verified afterwards; connectivity is not. |
+
+Once a test has finished, a failure to render, save, or send its image is reported separately and does not turn the result into a failure.
+
+### Kat SS / AnyTLS
+
+- Viewing only reads files and service state. It does not run Kat on the server or change anything. The output is what the configuration files contain, not proof of a working connection.
+- **Read-only, no installation**: the older layout with one service per protocol, standalone Kat instances, and servers with traces of old backends or unclear ownership. For the older layout, run `kat manage migrate` on the server first (Kat 0.9.0 or later). GUKO never migrates it for you.
+- **New installation** needs root, Linux amd64, systemd, and `bash`, `curl`, `sha256sum`, `mktemp`, `timeout`, and `flock` on the server. If anything is missing, it stops. It never installs dependencies or upgrades an existing kernel.
+- A confirmation is valid for 10 minutes and only for the same user, chat, server, and protocol. If the server address or remote configuration changes, confirm again.
+- If the connection drops during installation, the result is reported as unknown and checked once, read-only. It is never reinstalled automatically.
+
+### Fonts
+
+IP quality and NodeQuality images need the font `xyBarNQ.ttf`, which you supply in `fonts/`. It is not in the image; make sure you are authorized to use it. Without it, tests still run but no image is produced. Streaming, NextTrace, and GB5 images use fonts included in the image. See [RENDERING.md](telegram-bot/RENDERING.md).
+
+### Nezha sync (experimental, off by default)
+
+See [optional/README.md](optional/README.md). It only adds and updates entries that came from Nezha. It never deletes servers or changes manually added servers or saved SSH destinations.
 
 ---
 
-## 🧩 Source run (development)
+## 🧩 Run without Docker (development)
+
+Requires Python 3.13, `openssh-client`, and `sshpass`. Images also need Node.js 24, Playwright 1.59.1, Chromium, `librsvg2-bin`, and the DejaVu and Noto CJK fonts; the [Dockerfile](telegram-bot/Dockerfile) is the reference. The program does not read `.env` by itself or download missing tools.
 
 ```bash
 git clone https://github.com/shui1iao/GUKO.git
@@ -417,10 +445,17 @@ cd GUKO
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r telegram-bot/requirements.txt
-cp .env.example .env
-cp servers.example.json servers.json
+bash install.sh
 nano .env
-python3 telegram-bot/bot.py
+
+set -a; . ./.env; set +a
+export DATA_DIR="$PWD/data"
+export GUKO_INV="$DATA_DIR/servers.json" HISTORY_JSON="$DATA_DIR/history.json"
+export RESULTS_DIR="$DATA_DIR/results" MEDIA_DIR="$DATA_DIR/media" TMP_DIR="$DATA_DIR/tmp" KEYS_DIR="$DATA_DIR/keys"
+export GUKO_DEFAULT_KEY="$DATA_DIR/keys/id_ed25519" CHECKPLACE_TERMINAL_FONT="$PWD/fonts/xyBarNQ.ttf"
+export RENDER_CHECKPLACE="$PWD/telegram-bot/render_checkplace.py"
+export BGP_FETCH="$PWD/telegram-bot/tools/bgp_fetch.py" IPPURE_DOWNLOAD="$PWD/telegram-bot/tools/download_ippure.js"
+PYTHONPATH="$PWD" python3 telegram-bot/bot.py
 ```
 
 Syntax check:
@@ -434,80 +469,28 @@ make check
 ## 🔐 Privacy
 
 - The repository does not contain any Bot Token, real user ID, server password, or private key.
-- `.env`, `servers.json`, `keys/`, `media/`, and `tmp/` are ignored by Git. Do not commit real configuration.
+- `.env`, `data/`, `fonts/`, and the inventory, history, key, and result paths of the older layout are ignored by Git. Do not commit real configuration.
 - Whitelist mode is enabled by default. The Bot refuses to start when allowed users are not configured.
 - IPPure, bgp.tools, NodeQuality, TCPQuality, Service Unlock streaming checks, and similar features will access corresponding third-party services. Streaming uses fixed anonymous probes and at most two HTTPS country sources for auto scheduling; no account credentials or old upstream script execution. TCPQuality report-producing modes upload results to `tcpquality.ibsgss.uk` to generate a public report; route-only mode does not upload a report.
 - Deleting a server only removes local Bot configuration. It does not delete or reinstall the remote machine.
 
 ## License
 
-Original portions: MIT. Unified integration modifications: AGPL-3.0-only; the combined image is not MIT-only. See NOTICE-STREAM.md.
+Original portions are MIT. The unified streaming integration and related changes are AGPL-3.0-only, so the image as a whole is not MIT-only. See [NOTICE-STREAM.md](NOTICE-STREAM.md).
 
----
+**Corresponding source**: every [Release](https://github.com/shui1iao/GUKO/releases) includes the full source of that version as `guko-vX.Y.Z-source.zip`, with `SHA256SUMS`. The image label `org.opencontainers.image.revision` records the exact commit. If you offer a modified version as a remote service, you must provide the source you actually run and set `GUKO_SOURCE_URL`.
 
-## Stream integration distribution
+## Development and releases
 
-The public Dockerfile builds linux/amd64 and linux/arm64 independently of private
-local images. Every new task resolves official latest metadata and freezes its
-binary, hashes and complete source; failures never fall back to old cache.
-The stable `guko-unified-v1` execution envelope is supported without interpreting
-business catalogues or layouts. New jobs request whole-report IPv4 with `--family 4`;
-official CLI v0.5.13 publication and dependency verification must precede GUKO
-publication. Unknown execution protocols stop. Existing history is not rerun or relabelled.
+- Tool sources, checks, and safety limits are described in [EXECUTOR.md](EXECUTOR.md) (Chinese).
+- Multi-platform build: `docker buildx build --platform linux/amd64,linux/arm64 -f telegram-bot/Dockerfile .`
+- When you add a Python module to the repository root, update `scripts/runtime_modules.txt` and the Dockerfile `COPY`. Tests check that they match.
+- `python scripts/build-source.py --commit <commit>` builds the release source archive only from the Git objects of that commit. Without arguments it writes `-dev-source.zip` from the working tree, which must not be published as release source.
+- Offline tests need the dependencies in the image. Build the test program first:
 
-`python scripts/build-source.py` creates `dist/guko-v0.7.9-source.zip` and SHA256SUMS
-from tracked exact GUKO Corresponding Source (excluding unused historical CLI bundles);
-per-task CLI complete source is offered independently at its frozen release.
-No inventory, credentials, private fonts or recursive generated archives are
-included. MIT/AGPL obligations and third-party notices remain intact.
+  ```bash
+  CGO_ENABLED=0 go build -o tests/native-fixture tests/native_fixture.go
+  python -m unittest discover -s tests -v
+  ```
 
-## Kat proxy integration
-
-SS and AnyTLS each have one entry reading all supported Kat instances through
-a bounded POSIX/systemd/proc snapshot, parsed inside GUKO. The new layout is
-`/etc/systemd/system/kat.service` with `/etc/kat/config.json`; inbound names map
-exactly to `KatManagerTLS.<name>` / `KatManagerSNI.<name>` comments. Every SS and
-AnyTLS inbound, including migrated additional names and IPv6 listeners, is exported.
-Global `KatManagerAdopted` and scoped `KatManagerAdopted.<name>` validate only the
-stamp format, plus an existing inbound name for scoped markers, without protocol
-restrictions. Legacy per-instance units/JSON and unscoped markers remain readable.
-Mixed layouts, orphan JSON in the new layout, duplicate/missing names or mismatched markers are
-rejected rather than inferred. Existing nodes never
-run Kat management, require remote Python or change files/services. Unknown or
-conflicting authority fails closed. VLESS new actions and executors are removed;
-old callbacks explicitly reject, while historical records/URI display and remote
-VLESS services stay untouched. Snell is unchanged.
-
-Only a separate, expiring, user/chat/server/protocol-bound confirmation may install
-a missing managed inbound (name exactly `ss` or `anytls`, regardless of service
-state). Additional names do not substitute for the managed inbound. Any legacy Kat
-unit blocks installation with an instruction to run `kat manage migrate` (requires
-Kat ≥0.9.0) on the machine first; GUKO never migrates. `kat manage install <kind>
---host … --name <kind> [--port …] --sha256 … --yes` appends and hot-reloads the shared
-configuration, creating/starting the service only when absent. Readback requires exactly one new
-inbound named exactly `ss`/`anytls`, with unchanged previous inbounds, global
-configuration and existing TLS/SNI markers. Auto-named `-2`/`-3` additions are refused;
-a later view recognizes the managed name and does not offer another installation.
-Missing prerequisites stop; dependencies are never installed and existing shared kernels are never upgraded.
-
-New installation needs Kat-Server ≥0.9.0 built-in management, checked through bounded,
-single-line `kat manage capabilities` JSON: manage_api=1, matching layout, install
-action, selected kind and every used install flag (including --name and --yes). Existing
-`/usr/local/bin/kat` is used without any download or upgrade. Unsupported kernels
-are refused with an explicit instruction to upgrade first (`kat manage update` or
-manually to ≥0.9.0). Only a missing kernel resolves official stable latest, freezing
-the binary and same-release `.sha256` and checking hashes remotely before probing
-capabilities. When latest is still 0.8.4 without manage, installation safely refuses;
-there is no old installer fallback or apt dependency bootstrap. JSON is parsed in
-GUKO, not with remote Python/jq. Probe and install own separate self-cleaning temp
-directories; installation downloads the same frozen assets again and requires the
-exact approved capabilities digest, avoiding a persistent executable across SSH
-sessions. Offline tests cover incompatible/malformed/oversized capabilities, old
-existing kernels, SHA256 verification, Python-free scripts, confirmation and races.
-
-Readback is file evidence,
-not connectivity or effective-credential verification. Unknown TLS export is marked
-unsupported, never silently insecure. Release verification uses offline regressions and isolated containers, not live
-measurements, installations or Telegram messages. Publishing does not deploy.
-
-After publication, exact Corresponding Source: https://github.com/shui1iao/GUKO/releases/download/v0.7.9/guko-v0.7.9-source.zip ; verify SHA256SUMS in the same Release. OCI revision identifies the source commit. MIT/AGPL and third-party notices remain applicable.
+- Release order: CI passes for the exact commit on `main` → version tag is pushed → version and commit are checked, and assets are built and verified → multi-platform image is built → GitHub Release is created → `latest` moves last. An existing Release is never overwritten, and publishing never deploys to any instance.

@@ -231,6 +231,71 @@ class KatContractTests(unittest.TestCase):
         with self.assertRaises(ProxyReadError):render_snapshot('vless','example.invalid',{})
 
 
+class KatOwnershipTests(unittest.TestCase):
+    def standalone_records(self):
+        old, _, _ = fixture('ss')
+        records = {key: value for key,value in old['records'].items() if key[0] in ('legacy','legacy_trace')}
+        records['binary','kat'] = records['kernel','kat'] = b'absent'
+        records['standalone',k.STANDALONE] = b'f'*64
+        for field in ('unit','cmdline','cgroup'):
+            data = old['records'][field,'kat-ss.service']
+            if field == 'cgroup':
+                data = bytes.fromhex(data.decode())
+            data = (data.replace(b'kat-ss.service', k.STANDALONE.encode())
+                    .replace(b'/usr/local/bin/kat',k.STANDALONE_EXE.encode())
+                    .replace(b'/etc/kat/ss.json',k.STANDALONE_CONFIG.encode()))
+            records[field,k.STANDALONE] = data.hex().encode() if field == 'cgroup' else data
+        records['unitfile',k.STANDALONE] = ('[Service]\nExecStart='+k.STANDALONE_EXE+' run '+k.STANDALONE_CONFIG+'\nPrivateTmp=true\n').encode()
+        data = encode({'inbounds':[inbound('ss')]})
+        records['configpath',k.STANDALONE_CONFIG] = k.STANDALONE_CONFIG.encode()
+        records['configsig',k.STANDALONE_CONFIG] = b'1:2:'+hashlib.sha256(data).hexdigest().encode()
+        return records, data
+
+    def test_standalone_exact_active_ss_only_and_always_read_only(self):
+        records, data = self.standalone_records()
+        plan = k.discovery(frame(records))
+        records['config',k.STANDALONE_CONFIG] = data
+        self.assertEqual(plan['layout'],'standalone')
+        self.assertEqual(k.parse_nodes('ss',plan,frame(records))[0]['unit'],k.STANDALONE)
+        self.assertEqual(k.parse_nodes('anytls',plan,frame(records)),[])
+        with self.assertRaisesRegex(k.KatError,'独立'):
+            k.install_command('anytls','example.invalid','',plan,{},'a'*64)
+        for bad in [data+b' ', encode({'inbounds':[inbound('anytls')]})]:
+            records['config',k.STANDALONE_CONFIG] = bad
+            with self.assertRaises(k.KatError):
+                k.parse_nodes('ss',plan,frame(records))
+
+    def test_standalone_mixed_core_wrong_argv_stopped_or_missing_signature_refused(self):
+        for mode in ('mixed','argv','stopped','signature'):
+            records,_ = self.standalone_records()
+            if mode == 'mixed':
+                records.update(consolidated_fixture()[0]['records'])
+            if mode == 'argv':
+                records['cmdline',k.STANDALONE] += b'other\0'
+            if mode == 'stopped':
+                records['unit',k.STANDALONE] = records['unit',k.STANDALONE].replace(b'=active',b'=inactive')
+            if mode == 'signature':
+                records.pop(('configsig',k.STANDALONE_CONFIG))
+            with self.subTest(mode=mode), self.assertRaises(k.KatError):
+                k.discovery(frame(records))
+
+    def test_additional_only_with_dormant_backend_can_read_but_not_install(self):
+        for kind in k.KINDS:
+            plan,packet,_ = consolidated_fixture([named_inbound(kind, kind+'-extra')])
+            plan['legacy'][kind]['trace'] = True
+            nodes = k.parse_nodes(kind,plan,frame(packet))
+            self.assertEqual(len(nodes),1)
+            self.assertFalse(k.is_installed(kind,plan,nodes))
+            with self.assertRaisesRegex(k.KatError,'旧后端'):
+                k.require_installable(plan)
+
+    def test_other_protocol_orphan_blocks_legacy_discovery(self):
+        records = fixture('ss')[0]['records']
+        records['configpath','/etc/kat/anytls.json'] = b'/etc/kat/anytls.json'
+        with self.assertRaisesRegex(k.KatError,'权威'):
+            k.discovery(frame(records))
+
+
 class ConsolidatedKatTests(unittest.TestCase):
     def test_discovery_and_all_named_nodes_including_migrated_ipv6(self):
         entries = [named_inbound('ss'), named_inbound('ss', 'ss-extra', 8444),

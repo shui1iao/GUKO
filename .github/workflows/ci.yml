@@ -14,7 +14,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Bash syntax
-        run: bash -n release.sh install.sh release.sh scripts/security-scan.sh
+        # "bash -n a b" only checks a; the rest become its arguments.
+        run: |
+          for script in *.sh scripts/*.sh; do
+            echo "$script"
+            bash -n "$script"
+          done
       - name: Secret scan
         run: bash scripts/security-scan.sh
       - name: Setup Python
@@ -22,15 +27,21 @@ jobs:
         with:
           python-version: '3.13'
       - name: Python compile
-        run: python -m py_compile auth.py guko.py jiaoops.py stream_unified.py tool_sources.py kat_proxy.py proxy_nodes.py scripts/build-source.py telegram-bot/bot.py optional/update_from_nezha.py
+        run: python -m py_compile $(cat scripts/runtime_modules.txt) scripts/*.py telegram-bot/*.py telegram-bot/tools/*.py optional/*.py
       - name: Exact source packager regression
         run: python -m unittest discover -s tests -p test_source_release.py -v
       - name: Docker build
         run: docker build -t guko-ci -f telegram-bot/Dockerfile .
+      - name: Built image imports the bot and reports its own version
+        # An old .env may still set GUKO_VERSION; metadata is also optional.
+        run: |
+          check='import bot; assert bot.GUKO_VERSION == open("/app/version.txt").read().strip(), bot.GUKO_VERSION'
+          docker run --rm --network none -e GUKO_VERSION=0.0.1 guko-ci python -c "$check"
+          docker run --rm --network none guko-ci sh -c 'rm guko-build.json && python -c "$1"' sh "$check"
       # Openly licensed font is only for synthetic safety/geometry tests.
       # Private approved-image golden tests are run by the operator, never uploaded.
-      - name: ANSI renderer tests
-        run: docker run --rm --network none -e CHECKPLACE_TERMINAL_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf -v "$PWD:/src:ro" -w /src guko-ci sh -c 'node --test telegram-bot/tests/test_render_ansi*.js'
+      - name: Browser renderer and export tests
+        run: docker run --rm --network none -e CHECKPLACE_TERMINAL_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf -v "$PWD:/src:ro" -w /src guko-ci sh -c 'node --test telegram-bot/tests/test_*.js'
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.2'

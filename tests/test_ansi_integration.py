@@ -137,7 +137,7 @@ class AnsiIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_nq_sends_only_combined_link(self):
         nq = 'https://nodequality.com/r/abcdefgh12345678abcdefgh12345678'
-        with patch.object(bot, 'run_subprocess', AsyncMock(return_value=(0, nq + '\n' + URL))), patch.object(bot, 'read_nodequality_ansi_logs', AsyncMock(), create=True) as read, patch.object(bot, 'render_ansi_png', AsyncMock(), create=True) as render:
+        with patch.object(bot, 'run_subprocess', AsyncMock(return_value=(0, 'GUKO_NQ_RESULTS=15\n' + nq + '\n' + URL))), patch.object(bot, 'read_nodequality_ansi_logs', AsyncMock(), create=True) as read, patch.object(bot, 'render_ansi_png', AsyncMock(), create=True) as render:
             await bot.run_nq_task(self.tg, 1, SERVER, 'ansi-test', bot.NQ_ALL_MASK)
         render.assert_not_awaited()
         read.assert_not_awaited()
@@ -189,6 +189,38 @@ class AnsiIntegrationTest(unittest.IsolatedAsyncioTestCase):
         run.assert_not_awaited()
 
 class NodeQualityShellTest(unittest.TestCase):
+    def test_nq_preflight_and_result_receipt_without_network(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            guard = root / 'guard'
+            guard.write_text(bot._NQ_GUARD)
+            curl = root / 'curl'
+            curl.write_text(r'''#!/bin/sh
+if [ "$1" = -X ]; then cat >/dev/null; echo uploaded; exit; fi
+while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done
+case "$3" in
+  */swap.sh) echo 'check_swap() { :; }' > "$2" ;;
+  *Hardware* ) printf '%s\n' "$HQ" > "$2" ;;
+  *) printf '#!/bin/bash\n:\n' > "$2" ;;
+esac
+''')
+            curl.chmod(0o700)
+            main = r'''echo started
+. <(curl -sL https://raw.githubusercontent.com/LloydAsp/NodeQuality/refs/heads/main/part/swap.sh)
+check_swap || exit 2
+result_directory=$PWD
+curl -Ls https://Hardware.Check.Place | bash > hardware_quality.log
+printf 'payload' | curl -X POST --data-binary @- https://api.nodequality.com/api/v1/record
+'''
+            for body, expected in [('<?xml version="1.0"?>', 'INVALID=hardware'),
+                                   ('#!/bin/bash\n:', 'RESULTS=0'),
+                                   ('#!/bin/bash\necho report\necho \'{"ok":true}\' > hardware_quality.json', 'RESULTS=1')]:
+                env = dict(os.environ, PATH=td+':'+os.environ['PATH'], BASH_ENV=str(guard), GUKO_NQ_MASK='1', HQ=body)
+                run = subprocess.run(['bash','-c',main], env=env, cwd=td, capture_output=True, text=True, timeout=10)
+                self.assertIn('GUKO_NQ_'+expected, run.stderr)
+                self.assertEqual('started' in run.stdout, 'INVALID' not in expected)
+                self.assertEqual('uploaded' in run.stdout, expected == 'RESULTS=1')
+
     def test_official_script_unmodified_cleanup_and_exact_stdout_are_preserved(self):
         # Exercise the generated shell with a tiny upstream-shaped script. No
         # benchmark/network/SSH: fake curl serves this fixture from local disk.

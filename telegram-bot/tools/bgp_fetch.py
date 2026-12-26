@@ -1,10 +1,30 @@
 #!/usr/bin/env python3
-import argparse, gzip, ipaddress, json, re, shlex, subprocess, sys, tempfile, time, socket, zlib
+import argparse, gzip, ipaddress, json, re, shlex, subprocess, sys, tempfile, time, socket, zlib, signal
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from html.parser import HTMLParser
+from http.client import HTTPException
 from xml.etree import ElementTree
+
+if __name__ == '__main__':
+    # /app/tools/ in the image; telegram-bot/tools/ in a source checkout.
+    parent = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(parent.parent if parent.name == 'telegram-bot' else parent))
+from guko_chart_target import resolve_chart_target
+
+# Bot allows 120s. Leave room for startup, cleanup and error delivery.
+TOOL_BUDGET = 100.0
+RENDER_RESERVE = 15.0
+
+
+class BudgetExpired(BaseException):
+    """The CLI wall clock must also interrupt converters' fallback handlers."""
+
+
+def expire_budget(*_args):
+    raise BudgetExpired()
+
 
 OUTDIR = Path('/data/media/bgp')
 MAX_SVG_BYTES = 5 * 1024 * 1024
@@ -24,56 +44,25 @@ class TextParser(HTMLParser):
     def text(self): return '\n'.join(self.parts)
 
 def resolve_target(s):
-    raw = s.strip()
-    m = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', raw)
-    if m:
-        try:
-            return ipaddress.IPv4Address(m.group(1)), None
-        except Exception:
-            raise SystemExit('ERROR: invalid IPv4')
-
-    # Treat as domain/hostname: strip scheme/path/port and resolve A records.
-    host = re.sub(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', '', raw).split('/')[0].split('?')[0].strip('[]')
-    if '@' in host:
-        host = host.rsplit('@', 1)[-1]
-    if ':' in host and host.count(':') == 1:
-        host = host.rsplit(':', 1)[0]
-    host = host.strip().rstrip('.')
-    if not host or not re.match(r'^[A-Za-z0-9.-]+$', host):
-        raise SystemExit('ERROR: no IPv4 or valid domain found')
-
     try:
-        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
-    except socket.gaierror as e:
-        raise SystemExit(f'ERROR: failed to resolve domain {host}: {e}')
-    ips = []
-    for info in infos:
-        addr = info[4][0]
-        if addr not in ips:
-            ips.append(addr)
-    if not ips:
-        raise SystemExit(f'ERROR: no IPv4 A record found for {host}')
-    return ipaddress.IPv4Address(ips[0]), host
-
-def prefixes(ip):
-    # Prefer real visible prefixes from bgp.tools search, sorted by highest visibility.
-    # Tie-breaker: more-specific first, then bgp.tools row order. Blind /24 can be wrong.
-    real = search_prefixes(ip)
-    if real:
-        return [net for net, _visibility, _asn in real]
-    p24 = ipaddress.IPv4Network(f'{ip}/24', strict=False)
-    p23 = ipaddress.IPv4Network(f'{ip}/23', strict=False)
-    res=[p24]
-    if p23 != p24: res.append(p23)
-    return res
+        return resolve_chart_target(s)
+    except (ValueError, socket.gaierror) as exc:
+        raise SystemExit(f'ERROR: {exc}') from exc
 
 
-def search_prefixes(ip):
+def fallback_prefixes(ip):
+    return [ipaddress.IPv4Network(f'{ip}/{bits}', strict=False) for bits in (24, 23)]
+
+
+def prefixes(ip, timeout=20):
+    # Prefer real visible prefixes from bgp.tools, sorted by visibility.
+    real = search_prefixes(ip, timeout=timeout)
+    return [net for net, _, _ in real] or fallback_prefixes(ip)
+
+
+def search_prefixes(ip, timeout=20):
     url=f'https://bgp.tools/search?q={ip}'
-    try:
-        html,_=fetch(url)
-    except Exception:
-        return []
+    html,_=fetch(url, timeout=timeout)
     rows=[]
     text=html.decode('utf-8','ignore')
     visibility_rank={'high': 3, 'medium': 2, 'low': 1}
@@ -153,7 +142,10 @@ def decompress_limited(data, encoding):
 def fetch(url, timeout=20):
     req=Request(url, headers=HEADERS)
     with urlopen(req, timeout=timeout) as r:
-        data = r.read(MAX_SVG_BYTES + 1)
+        try:
+            data = r.read(MAX_SVG_BYTES + 1)
+        except HTTPException as exc:  # e.g. a truncated chunked body; not an OSError
+            raise URLError(f'incomplete response: {type(exc).__name__}') from exc
         if len(data) > MAX_SVG_BYTES:
             raise URLError('response exceeds SVG size limit')
         enc = (r.headers.get('content-encoding') or '').lower()
@@ -207,7 +199,7 @@ def fetch_via_managed_server(url, relay_config, timeout=40):
     ):
         return None
     remote = (
-        f'curl -fsSL --max-time 25 --max-filesize {MAX_SVG_BYTES} '
+        f'curl -fsSL --max-time {min(timeout, 25):.3f} --max-filesize {MAX_SVG_BYTES} '
         '-A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122 Safari/537.36" '
         '-H "Referer: https://bgp.tools/" '
         '-H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" '
@@ -223,7 +215,7 @@ def fetch_via_managed_server(url, relay_config, timeout=40):
                     '-o', 'PasswordAuthentication=no',
                     '-o', 'StrictHostKeyChecking=accept-new',
                     '-o', f'UserKnownHostsFile={known_hosts}',
-                    '-o', 'ConnectTimeout=12',
+                    '-o', f'ConnectTimeout={max(1, min(12, int(timeout)))}',
                     '-p', str(port), f'{user}@{host}', remote,
                 ],
                 stdout=output,
@@ -236,8 +228,12 @@ def fetch_via_managed_server(url, relay_config, timeout=40):
                 return None
             output.seek(0)
             data = output.read(MAX_SVG_BYTES + 1)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError('BGP relay timed out') from exc
     except (OSError, subprocess.SubprocessError):
         return None
+    if result.returncode == 28:  # remote curl timeout
+        raise TimeoutError('BGP relay timed out')
     if (
         result.returncode
         or len(data) > MAX_SVG_BYTES
@@ -373,30 +369,67 @@ def svg_to_png(svg_path: Path, png_path: Path):
     detail = '; '.join(errors) if errors else 'no converter executable found'
     raise RuntimeError(f'failed to convert SVG to PNG: {detail}')
 
-def fetch_bgp(ip, domain=None, outdir=OUTDIR, relay_config=None):
+def service_failure(timed_out):
+    if timed_out:
+        print('TIMEOUT\nREASON=bgp.tools request or task deadline exceeded')
+        return 4
+    print('UNAVAILABLE\nREASON=bgp.tools service unavailable or invalid response')
+    return 5
+
+
+def timed_out(exc):
+    return isinstance(getattr(exc, 'reason', exc), TimeoutError)
+
+
+def fetch_bgp(ip, domain=None, outdir=OUTDIR, relay_config=None, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + TOOL_BUDGET
+    stop = deadline - RENDER_RESERVE
     outdir.mkdir(parents=True, exist_ok=True)
-    tried=[]; ph=None
-    for net in prefixes(ip):
-        pfx=str(net)
-        urlip=pfx.replace('/','_')
-        url=f'https://bgp.tools/pathimg/rt-{urlip}'
-        tried.append(url)
+    remaining = stop - time.monotonic()
+    if remaining <= 0:
+        return service_failure(True)
+    failed = timeout_seen = False
+    try:
+        candidates = prefixes(ip, timeout=min(20, remaining / 3))
+    except OSError as exc:
+        # Try the same blind fallbacks; a search outage isn't proof of no route.
+        candidates = fallback_prefixes(ip)
+        failed, timeout_seen = True, timed_out(exc)
+    ph = None
+    for index, net in enumerate(candidates):
+        now = time.monotonic()
+        if now >= stop:
+            return service_failure(True)
+        share = (stop - now) / (len(candidates) - index)
+        candidate_end = now + share
+        pfx = str(net)
+        url = 'https://bgp.tools/pathimg/rt-' + pfx.replace('/', '_')
         data = None
         try:
-            data, ctype = fetch(url)
-        except HTTPError as e:
-            if e.code == 404: continue
-        except (URLError, TimeoutError):
-            pass
-        if data is not None and placeholder(data):
-            ph=pfx; continue
-        if data is None or not is_svg_document(data):
-            relayed = fetch_via_managed_server(url, relay_config) if relay_config else None
-            if not relayed:
+            data, _ = fetch(url, timeout=min(20, share / (2 if relay_config else 1)))
+        except OSError as exc:
+            if isinstance(exc, HTTPError) and exc.code == 404:
                 continue
-            data, ctype = relayed
-            if placeholder(data):
-                ph=pfx; continue
+            timeout_seen |= timed_out(exc)
+        if data is None or not is_svg_document(data):
+            left = candidate_end - time.monotonic()
+            relayed = None
+            if relay_config and left >= 0.1:
+                try:
+                    relayed = fetch_via_managed_server(url, relay_config, timeout=min(40, left))
+                except TimeoutError:
+                    timeout_seen = True
+            if not relayed:
+                failed = True
+                timeout_seen |= left <= 0
+                continue
+            data, _ = relayed
+        if placeholder(data):
+            ph = pfx
+            continue
+        if time.monotonic() >= deadline:
+            return service_failure(True)
         stamp=int(time.time())
         base=f'bgp-{str(net).replace("/","_")}-{stamp}'
         svg=outdir/(base+'.svg')
@@ -405,15 +438,21 @@ def fetch_bgp(ip, domain=None, outdir=OUTDIR, relay_config=None):
         latest=outdir/(f'latest-{target_safe}.png')
         svg.write_bytes(data)
         svg_to_png(svg, png)
+        if time.monotonic() >= deadline:
+            return service_failure(True)
         latest.write_bytes(png.read_bytes())
         try: svg.unlink()
         except Exception: pass
         print(f'OK\nTARGET={domain or ip}\nIP={ip}\nPREFIX={pfx}\nPNG={png}\nLATEST={latest}\nURL=https://bgp.tools/prefix/{pfx}')
         return 0
+    if time.monotonic() >= stop or timeout_seen:
+        return service_failure(True)
+    if failed:
+        return service_failure(False)
     if ph:
         print(f'PLACEHOLDER\nTARGET={domain or ip}\nIP={ip}\nPREFIX={ph}\nURL=https://bgp.tools/prefix/{ph}\nREASON=bgp.tools temporarily returned no path image; please retry once')
         return 2
-    pfx=str(prefixes(ip)[0])
+    pfx=str(candidates[0]) if candidates else ''
     print(f'NONE\nTARGET={domain or ip}\nIP={ip}\nPREFIX={pfx}\nURL=https://bgp.tools/prefix/{pfx}\nREASON=no usable BGP path image found')
     return 3
 
@@ -421,13 +460,28 @@ def tld(domain):
     parts=domain.split('.')
     return '.'.join(parts[-2:]) if len(parts)>=2 else domain
 
-def fetch_dns(ip, domain=None):
-    for net in prefixes(ip):
+def fetch_dns(ip, domain=None, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + TOOL_BUDGET
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return service_failure(True)
+    try:
+        candidates = prefixes(ip, timeout=min(20, remaining / 3))
+    except OSError as exc:
+        return service_failure(timed_out(exc))
+    failed = timeout_seen = False
+    for index, net in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return service_failure(True)
         pfx=str(net)
         url=f'https://bgp.tools/prefix/{pfx}#dns'
         try:
-            html,_=fetch(url)
-        except Exception:
+            html,_=fetch(url, timeout=min(20, remaining / (len(candidates) - index)))
+        except OSError as exc:
+            failed = True
+            timeout_seen |= timed_out(exc)
             continue
         parser=TextParser(); parser.feed(html.decode('utf-8','ignore'))
         text=parser.text()
@@ -442,6 +496,8 @@ def fetch_dns(ip, domain=None):
             print('\n'.join(lines[:80]))
             print('DNS_LINES_END')
             return 0
+    if failed:
+        return service_failure(timeout_seen)
     print(f'NONE_DNS\nTARGET={domain or ip}\nIP={ip}\nREASON=no DNS records found')
     return 3
 
@@ -452,10 +508,25 @@ def main():
     ap.add_argument('--relay-config', help='mode-0600 resolved key-only SSH relay config')
     ap.add_argument('ip')
     args=ap.parse_args()
-    ip, domain = resolve_target(args.ip)
-    return fetch_dns(ip, domain) if args.dns else fetch_bgp(
-        ip, domain, Path(args.outdir), Path(args.relay_config) if args.relay_config else None
-    )
+    # urlopen bounds inactivity, not a slow-drip body. This wall clock also covers
+    # parsing, converters and the relay. Python delivers it between bytecodes, so a
+    # blocking C call (getaddrinfo) can delay it; the bot's 120s kill is the hard stop.
+    deadline = time.monotonic() + TOOL_BUDGET
+    previous = signal.signal(signal.SIGALRM, expire_budget)
+    signal.setitimer(signal.ITIMER_REAL, TOOL_BUDGET)
+    try:
+        ip, domain = resolve_target(args.ip)
+        if args.dns:
+            return fetch_dns(ip, domain, deadline=deadline)
+        return fetch_bgp(ip, domain, Path(args.outdir),
+                         Path(args.relay_config) if args.relay_config else None,
+                         deadline=deadline)
+    except BudgetExpired:
+        return service_failure(True)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
 
 if __name__ == '__main__':
     raise SystemExit(main())

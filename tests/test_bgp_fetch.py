@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
+import http.client
 import importlib.util
+import io
 import ipaddress
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +18,7 @@ import urllib.error
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -70,7 +74,7 @@ class BGPFetchTest(unittest.TestCase):
     def test_login_html_is_retried_through_the_selected_managed_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.render_with(
-                lambda _url: (b"<html><h1>Login to bgp.tools</h1></html>", "text/html"),
+                lambda _url, **_kwargs: (b"<html><h1>Login to bgp.tools</h1></html>", "text/html"),
                 tmp,
             )
 
@@ -83,12 +87,12 @@ class BGPFetchTest(unittest.TestCase):
             None,
         )
         with tempfile.TemporaryDirectory() as tmp:
-            self.render_with(lambda _url: (_ for _ in ()).throw(error), tmp)
+            self.render_with(lambda _url, **_kwargs: (_ for _ in ()).throw(error), tmp)
 
     def test_body_read_timeout_is_retried_through_managed_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.render_with(
-                lambda _url: (_ for _ in ()).throw(TimeoutError("body read timed out")),
+                lambda _url, **_kwargs: (_ for _ in ()).throw(TimeoutError("body read timed out")),
                 tmp,
             )
 
@@ -123,7 +127,8 @@ class BGPFetchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            def fetch_direct(url):
+            def fetch_direct(url, timeout):
+                self.assertLessEqual(timeout, 20)
                 seen.append(url)
                 return VALID_SVG, "image/svg+xml"
 
@@ -330,6 +335,100 @@ class BGPFetchTest(unittest.TestCase):
                 )
             self.assertIsNotNone(generated.await_args)
             self.assertIsNone(generated.await_args.args[1])
+
+    def fetch_result(self, tmp, **patches):
+        """Run fetch_bgp offline and return (exit code, printed text)."""
+        out = io.StringIO()
+        with patch.multiple(bgp, **patches), contextlib.redirect_stdout(out):
+            code = bgp.fetch_bgp(ipaddress.IPv4Address("198.51.100.238"), outdir=Path(tmp))
+        return code, out.getvalue()
+
+    def test_no_route_does_not_query_prefixes_again(self):
+        not_found = urllib.error.HTTPError("https://bgp.tools/x", 404, "Not Found", Message(), None)
+        prefixes = Mock(return_value=[ipaddress.IPv4Network("198.51.100.0/24")])
+        with tempfile.TemporaryDirectory() as tmp:
+            code, text = self.fetch_result(tmp, prefixes=prefixes, fetch=Mock(side_effect=not_found))
+        self.assertEqual(code, 3)
+        self.assertTrue(text.startswith("NONE\n"))
+        prefixes.assert_called_once()
+
+    def test_timeout_and_outage_are_not_reported_as_no_route(self):
+        nets = [ipaddress.IPv4Network("198.51.100.0/24")]
+        for error, code, state in (
+            (TimeoutError("read"), 4, "TIMEOUT"),
+            (urllib.error.URLError(TimeoutError("connect")), 4, "TIMEOUT"),
+            (urllib.error.URLError("refused"), 5, "UNAVAILABLE"),
+        ):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                got, text = self.fetch_result(
+                    tmp, prefixes=Mock(return_value=nets), fetch=Mock(side_effect=error)
+                )
+                self.assertEqual((got, text.split("\n")[0]), (code, state))
+
+    def test_search_outage_tries_fallbacks_but_never_claims_no_route(self):
+        def fetch(url, timeout):
+            if "/search?" in url:
+                raise urllib.error.URLError("refused")
+            raise urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mocked = Mock(side_effect=fetch)
+            code, text = self.fetch_result(tmp, fetch=mocked)
+        self.assertEqual((code, text.split("\n")[0]), (5, "UNAVAILABLE"))
+        self.assertEqual(mocked.call_count, 3)  # one search, then /24 and /23
+
+    def test_candidates_share_one_deadline(self):
+        clock = [1000.0]
+        timeouts = []
+
+        def slow(_url, timeout):
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise TimeoutError("slow")
+
+        nets = [ipaddress.IPv4Network("198.51.100.0/24")] * 10
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            bgp.time, "monotonic", side_effect=lambda: clock[0]
+        ):
+            code, _ = self.fetch_result(tmp, prefixes=Mock(return_value=nets), fetch=slow)
+        self.assertEqual(code, 4)
+        self.assertLessEqual(sum(timeouts), bgp.TOOL_BUDGET - bgp.RENDER_RESERVE + 0.01)
+        self.assertEqual(len(timeouts), 10)
+
+    def test_truncated_body_is_an_outage_not_a_crash(self):
+        response = MagicMock()
+        response.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"x")
+        response.__exit__.return_value = False
+        with patch.object(bgp, "urlopen", return_value=response):
+            with self.assertRaises(urllib.error.URLError):
+                bgp.fetch("https://bgp.tools/pathimg/test")
+
+    def test_tool_starts_from_source_and_image_layouts(self):
+        source = ROOT / "telegram-bot" / "tools" / "bgp_fetch.py"
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "app"
+            (image / "tools").mkdir(parents=True)
+            shutil.copy2(source, image / "tools")
+            shutil.copy2(ROOT / "guko_chart_target.py", image)
+            for script in (source, image / "tools" / "bgp_fetch.py"):
+                with self.subTest(script=script):
+                    # An invalid target stops before any DNS or HTTP request.
+                    done = subprocess.run(
+                        [sys.executable, str(script), "198.51.100.0/24"],
+                        cwd=tmp, env=env, capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn("ERROR:", done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+
+    def test_bot_classifies_only_the_tool_status_line(self):
+        self.assertIn("超时", bot.bgp_failure_message(124, ""))
+        self.assertIn("超时", bot.bgp_failure_message(4, "TIMEOUT\nREASON=x"))
+        self.assertIn("不可用", bot.bgp_failure_message(5, "UNAVAILABLE\nREASON=x"))
+        self.assertIn("没有这个地址", bot.bgp_failure_message(3, "NONE\nTARGET=x"))
+        self.assertEqual(bot.bgp_failure_message(2, "PLACEHOLDER\nIP=x"), bot.bgp_retry_message())
+        self.assertEqual(bot.bgp_failure_message(1, "converter returned NONE"), "converter returned NONE")
 
     def test_tall_svg_reduces_target_width_below_telegram_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

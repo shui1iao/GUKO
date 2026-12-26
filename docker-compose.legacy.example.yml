@@ -1,0 +1,33 @@
+name: guko
+services:
+  guko-bot:
+    image: ${GUKO_IMAGE:-ghcr.io/shui1iao/guko:latest}
+    container_name: guko-bot
+    network_mode: host
+    shm_size: "1gb"
+    security_opt:
+      - seccomp=unconfined
+    # Reap orphaned Chromium/Crashpad children left behind by Playwright.
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    # Layout of installs created before the ./data directory. Still supported.
+    # Do not switch such an install to docker-compose.example.yml: that file
+    # reads ./data and would not see the existing inventory or history.
+    volumes:
+      # A missing file must stop here instead of becoming a directory.
+      - type: bind
+        source: ./servers.json
+        target: /data/servers.json
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./history.json
+        target: /data/history.json
+        bind:
+          create_host_path: false
+      - ./keys:/data/keys
+      - ./media:/data/media
+      - ./results:/data/results
+      - ./tmp:/data/tmp
+      - ./fonts:/data/fonts:ro

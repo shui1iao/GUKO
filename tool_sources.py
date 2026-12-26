@@ -5,13 +5,17 @@ content downloads are cached; latest/entry discovery always makes a new request.
 Hashes without an upstream digest establish content identity, NOT signatures.
 """
 import hashlib
+import http.client
 import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import socket
+import ssl
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 import urllib.error
@@ -24,11 +28,16 @@ class SourceError(ValueError):
     """Fixed diagnostics only: never propagate HTTP bodies, tokens or node data."""
 
 
+class RateLimitError(SourceError):
+    """GitHub's hourly REST quota, shared by every program on this server's IP."""
+
+
 class CloudflareChallengeError(SourceError):
     """Official HTTPS page returned a Cloudflare anti-bot challenge."""
 
 
 GB5_FINAL_VERSION = '5.5.1'
+FETCH_ATTEMPTS = 5
 
 
 OFFICIAL_HOSTS = {'api.github.com', 'github.com', 'raw.githubusercontent.com',
@@ -57,10 +66,54 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _transient(error):
+    """(reason, retryable, server-requested delay). Never the body or full URL."""
+    if isinstance(error, urllib.error.HTTPError):
+        headers = error.headers or {}
+        delay = str(headers.get('Retry-After') or '')
+        delay = int(delay) if re.fullmatch(r'[0-9]{1,6}', delay) else 0
+        if error.code in (403, 429) and str(headers.get('X-RateLimit-Remaining')) == '0':
+            return '', False, 0
+        # GitHub's secondary limit is a 403 that asks for a pause.
+        retry = error.code in (408, 429) or error.code >= 500 or (error.code == 403 and delay > 0)
+        return f'HTTP {error.code}', retry, delay
+    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return '证书校验失败', False, 0
+    if isinstance(cause, socket.gaierror):
+        return '域名解析失败', cause.errno == socket.EAI_AGAIN, 0
+    if isinstance(cause, (TimeoutError, ConnectionError, ssl.SSLError, http.client.HTTPException)):
+        return '连接中断或超时', True, 0
+    return type(cause).__name__, False, 0
+
+
 def fetch(url, limit=4 * 1024 * 1024, *, hosts=OFFICIAL_HOSTS):
+    """Read one official resource. Only this GET is repeated, for transient errors;
+    never an installation, benchmark, upload or an older version."""
+    for attempt in range(FETCH_ATTEMPTS):
+        try:
+            return _fetch_once(url, limit, hosts=hosts)
+        except CloudflareChallengeError:
+            raise
+        except SourceError as exc:
+            if exc.__context__ is None:
+                raise  # content or address rejected, not a transport failure
+            error = exc.__context__
+            reason, retry, delay = _transient(error)
+            if not reason:
+                reset = str(error.headers.get('X-RateLimit-Reset') or '')
+                wait = max(1, -(-(int(reset) - time.time()) // 60)) if re.fullmatch(r'[0-9]{1,12}', reset) else 60
+                raise RateLimitError(f'本机 IP 的 GitHub API 小时限额已用完（同机其他程序共用），约 {min(60, int(wait))} 分钟后恢复；未回退旧版。') from None
+            if not retry or delay > 30 or attempt == FETCH_ATTEMPTS - 1:
+                host = urllib.parse.urlsplit(url).hostname
+                raise SourceError(f'无法读取官方最新版来源（{host}：{reason}，已尝试 {attempt + 1} 次），已停止；未回退旧版。') from None
+            time.sleep(max(2 ** attempt, delay))
+
+
+def _fetch_once(url, limit, *, hosts):
     _url(url, hosts)
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'GUKO/0.7.9',
+        req = urllib.request.Request(url, headers={'User-Agent': 'GUKO (+https://github.com/shui1iao/GUKO)',
                                                    'Cache-Control': 'no-cache'})
         with urllib.request.build_opener(_Redirect(hosts)).open(req, timeout=60) as response:
             final = _url(response.geturl(), hosts)
@@ -106,17 +159,50 @@ def api(path):
         raise SourceError('官方版本元数据不兼容，已停止。') from None
 
 
+def _git_commit(repo, ref):
+    """The same official ref over Git's own HTTPS protocol, outside the REST quota."""
+    data, _ = fetch(f'https://github.com/{repo}/info/refs?service=git-upload-pack')
+    refs = {}
+    for commit, name in re.findall(rb'[0-9a-f]{4}([0-9a-f]{40}) (refs/(?:heads|tags)/[^\0\n]+)', data):
+        if name in refs:
+            raise SourceError('官方 Git 引用重复，已停止。')
+        refs[name] = commit.decode()
+    head, tag = (f'refs/{kind}/{ref}'.encode() for kind in ('heads', 'tags'))
+    if (head in refs) == (tag in refs):  # neither, or a branch and a tag share the name
+        raise SourceError('不能确认官方版本commit，已停止。')
+    # An annotated tag names a tag object; ^{} is the commit it points to.
+    return refs.get(head) or refs.get(tag + b'^{}') or refs[tag]
+
+
 def commit_for(repo, ref):
-    data = api(repo + '/commits/' + urllib.parse.quote(ref, safe=''))
+    try:
+        data = api(repo + '/commits/' + urllib.parse.quote(ref, safe=''))
+    except RateLimitError:
+        return _git_commit(repo, ref)
     commit = data.get('sha') if isinstance(data, dict) else None
     if not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40}', commit):
         raise SourceError('不能确认官方版本commit，已停止。')
     return commit
 
 
-def latest_release(repo):
+def _latest_tag(repo):
+    # GitHub's own redirect to the latest published, non-prerelease release.
+    _, final = fetch(f'https://github.com/{repo}/releases/latest')
+    prefix = f'https://github.com/{repo}/releases/tag/'
+    if not final.startswith(prefix):
+        raise SourceError('没有可确认的官方正式latest，已停止。')
+    return urllib.parse.unquote(final[len(prefix):])
+
+
+def latest_release(repo, *, need_assets=True):
     # Intentionally NEVER cached, including when all asset bytes already exist.
-    data = api(repo + '/releases/latest')
+    # Asset digests exist only in the API; never replace them with a weaker check.
+    try:
+        data = api(repo + '/releases/latest')
+    except RateLimitError:
+        if need_assets:
+            raise
+        data = {'draft': False, 'prerelease': False, 'tag_name': _latest_tag(repo), 'assets': [], 'id': None}
     if not isinstance(data, dict) or data.get('draft') is not False or data.get('prerelease') is not False:
         raise SourceError('没有可确认的官方正式latest，已停止。')
     tag = data.get('tag_name')
@@ -228,7 +314,7 @@ def script_content(data):
 
 
 def tcp_source():
-    r = latest_release('ibsgss/TcpQuality')
+    r = latest_release('ibsgss/TcpQuality', need_assets=False)
     base = 'https://raw.githubusercontent.com/ibsgss/TcpQuality/' + r['commit']
     files = {}
     for name in ('runTcpQuality.sh', 'runTcpQuality-core.sh'):
@@ -288,7 +374,48 @@ def script_source(kind):
             'integrity': 'official HTTPS fixed commit; content identity, not signature'}
 
 
+_GB5_DOWNLOADS = threading.BoundedSemaphore(2)
+_GB5_ARCHIVE_LIMIT = 160 * 1024 * 1024
+
+
+def _gb5_archive_digest(url):
+    """Hash the live archive without retaining a second copy on the controller."""
+    hosts = {'cdn.geekbench.com'}
+    req = urllib.request.Request(_url(url, hosts), headers={
+        'User-Agent': 'GUKO (+https://github.com/shui1iao/GUKO)', 'Cache-Control': 'no-cache', 'Accept-Encoding': 'identity',
+    })
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with urllib.request.build_opener(_Redirect(hosts)).open(req, timeout=60) as response:
+            final = _url(response.geturl(), hosts)
+            declared = response.headers.get('Content-Length')
+            if declared is not None and not 0 < int(declared) <= _GB5_ARCHIVE_LIMIT:
+                raise SourceError('Geekbench 5 官方包大小无效，已停止。')
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > _GB5_ARCHIVE_LIMIT:
+                    raise SourceError('Geekbench 5 官方包超出限额，已停止。')
+                digest.update(chunk)
+            if not size or (declared is not None and int(declared) != size):
+                raise SourceError('Geekbench 5 官方包为空或下载不完整，已停止。')
+        return digest.hexdigest(), final
+    except SourceError:
+        raise
+    except Exception:
+        raise SourceError('无法校验 Geekbench 5 官方包，已停止。') from None
+
+
 def gb5_source():
+    # The resolver runs in a worker thread; bound discovery and downloads together.
+    with _GB5_DOWNLOADS:
+        return _resolve_gb5_source()
+
+
+def _resolve_gb5_source():
     # Prefer the official legacy listing. Never select GB6 or reuse an unverified
     # local binary. Geekbench 5 is end-of-life at 5.5.1; if www.geekbench.com
     # blocks automated clients with a Cloudflare challenge, fetch the official
@@ -312,22 +439,23 @@ def gb5_source():
         version = max(set(packages), key=lambda v: tuple(map(int, v.split('.'))))
         listing_sha256 = hashlib.sha256(data).hexdigest()
     url = 'https://cdn.geekbench.com/Geekbench-' + version + '-Linux.tar.gz'
-    body, final_binary = fetch(url, 160 * 1024 * 1024, hosts={'cdn.geekbench.com'})
+    archive_digest, final_binary = _gb5_archive_digest(url)
     return {'repository': 'Primate Labs/Geekbench', 'version': version, 'commit': None,
             'resolved_at': datetime.now(timezone.utc).isoformat(),
             'listing_url': final, 'listing_sha256': listing_sha256,
-            'url': final_binary, 'sha256': hashlib.sha256(body).hexdigest(), 'download_cache': False,
+            'url': final_binary, 'sha256': archive_digest, 'download_cache': False,
             'source_offer': 'https://www.geekbench.com/',
             'integrity': integrity, 'arch': 'x86_64 Linux (GB5 existing product)'}
 
 
-def shell_download(meta, destination):
+def shell_download(meta, destination, *, retry=True):
     """Download only frozen URL and verify the exact bytes on the target too."""
     url, digest = meta['url'], meta['sha256']
     if not re.fullmatch(HEX, digest):
         raise SourceError('任务内容摘要无效，已停止。')
     _url(url, OFFICIAL_HOSTS | {'cdn.geekbench.com'})
     return ("curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 "
+            + ('--retry 4 --retry-connrefused --retry-max-time 90 ' if retry else '')
             + shlex.quote(url) + ' -o ' + destination + ' || exit 65; '
             + "printf '%s  %s\\n' " + shlex.quote(digest) + ' ' + destination
             + ' | sha256sum -c - >/dev/null || { echo "GUKO: frozen tool SHA256 mismatch"; exit 65; }; ')

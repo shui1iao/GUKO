@@ -1,15 +1,29 @@
 name: Publish Docker image
 
+# Pushes to main publish an image tagged with the commit only. Release images
+# are built here too, but only when called by release.yml after its checks.
+# This workflow never writes a version tag or "latest"; release.yml does.
 on:
   push:
     branches: [main]
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      commit:
+        description: 'Verified release commit'
+        required: true
+        type: string
+      release_tag:
+        description: 'Verified release tag, for example v0.7.0'
+        required: true
+        type: string
+    outputs:
+      digest:
+        description: 'Digest of the multi-platform image index'
+        value: ${{ jobs.publish.outputs.digest }}
 
 permissions:
   contents: read
-  actions: read
   packages: write
 
 env:
@@ -18,18 +32,37 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
-      - name: Verify exact main CI before release publication
-        if: github.ref_type == 'tag'
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+      - name: Image identity
+        id: identity
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/guko
+          REPOSITORY_URL: https://github.com/${{ github.repository }}
         run: |
-          SHA=$(git rev-parse HEAD)
-          MAIN=$(gh api "repos/${{ github.repository }}/git/ref/heads/main" --jq .object.sha)
-          test "$SHA" = "$MAIN"
-          gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push" \
-            --jq '.workflow_runs | any(.status == "completed" and .conclusion == "success")' | grep -qx true
+          commit=$(git rev-parse HEAD)
+          version=$(cat version.txt)
+          if [ -n "$RELEASE_TAG" ]; then
+            test "$RELEASE_TAG" = "v$version"
+            test "$RELEASE_COMMIT" = "$commit"
+            tag="$IMAGE:$commit-release"
+            source="$REPOSITORY_URL/releases/download/$RELEASE_TAG/guko-$RELEASE_TAG-source.zip"
+          else
+            tag="$IMAGE:$commit"
+            source="$REPOSITORY_URL/archive/$commit.zip"
+          fi
+          {
+            echo "commit=$commit"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "source=$source"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Login to GHCR
@@ -38,26 +71,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Image tags
-        id: tags
-        run: |
-          IMAGE=ghcr.io/${{ github.repository_owner }}/guko
-          echo "tags<<EOF" >> "$GITHUB_OUTPUT"
-          echo "$IMAGE:${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            echo "$IMAGE:${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-            echo "$IMAGE:latest" >> "$GITHUB_OUTPUT"
-          fi
-          echo EOF >> "$GITHUB_OUTPUT"
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: telegram-bot/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
-          build-args: GUKO_REVISION=${{ github.sha }}
+          tags: ${{ steps.identity.outputs.tag }}
+          build-args: |
+            GUKO_VERSION=${{ steps.identity.outputs.version }}
+            GUKO_REVISION=${{ steps.identity.outputs.commit }}
+            GUKO_SOURCE_URL=${{ steps.identity.outputs.source }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha

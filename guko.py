@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-import argparse, os, subprocess, sys, shlex, json
-from pathlib import Path
+import argparse
+import os
+import shlex
+import subprocess
+import sys
 
-from auth import resolve_ssh, ssh_args, ssh_display
+from auth import prepare_known_hosts, resolve_ssh, ssh_args, ssh_display
+from guko_inventory import find_server, inventory_path, read_inventory, server_id
 
-ROOT = Path(__file__).resolve().parent
-INV = Path(os.environ.get('GUKO_INV') or os.environ.get('VPSPILOT_INV') or ROOT / 'servers.json')
+INV = inventory_path()
 
 
 def load_inventory():
-    if not INV.exists():
-        return {'servers': []}
-    return json.loads(INV.read_text() or '{}')
+    return read_inventory(INV)
 
 
 def ssh_env_for(s, inv):
@@ -36,51 +37,66 @@ systemctl is-active nezha-agent >/dev/null 2>&1 && echo 'nezha=active' || echo '
 '''
 
 
-def main():
+def health(servers, inv):
+    failures = 0
+    for s in servers:
+        print(f"\n== {s.get('name') or server_id(s)} ==")
+        try:
+            print(ssh_display(s, inv))
+            args = ssh_args(s, health_cmd(), inv=inv)
+            r = subprocess.run(args, text=True, errors='replace', stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=30, env=ssh_env_for(s, inv))
+            print((r.stdout or '').rstrip())
+            if not r.returncode:
+                continue
+            print(f'failed: exit={r.returncode}')
+        except subprocess.TimeoutExpired:
+            print('failed: timed out')
+        except (OSError, ValueError) as exc:
+            print(f'failed: {exc}')
+        failures += 1
+    print(f'total={len(servers)} ok={len(servers) - failures} failed={failures}')
+    return int(bool(failures))
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(prog='guko', description='GUKO server manager')
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list')
     sub.add_parser('health')
-    runp = sub.add_parser('run'); runp.add_argument('name'); runp.add_argument('command', nargs=argparse.REMAINDER)
-    args = p.parse_args()
-    inv = load_inventory()
-    servers = inv.get('servers') or []
-    if args.cmd == 'list':
-        if not servers:
-            print('no servers in servers.json')
-        for s in servers:
-            extra = f" nezha_id={s.get('nezha_id')}" if s.get('nezha_id') is not None else ''
-            try:
-                endpoint = ssh_display(s, inv)
-            except Exception:
-                endpoint = '<no-host>'
-            print(f"{s.get('name','?')} {endpoint} {s.get('role','')}{extra}")
-    elif args.cmd == 'health':
-        if not servers:
-            print('no servers in servers.json')
-            return
-        for s in servers:
-            if not s.get('host') and not (s.get('ssh') or {}).get('host'):
-                print(f"\n== {s.get('name','?')} (<no-host>) ==")
-                print('skipped: no ssh host in inventory')
-                continue
-            print(f"\n== {s.get('name',s.get('host'))} ({ssh_display(s, inv)}) ==")
-            r = subprocess.run(ssh_args(s, health_cmd(), inv=inv), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, env=ssh_env_for(s, inv))
-            print(r.stdout.rstrip())
-    elif args.cmd == 'run':
-        target = next((s for s in servers if s.get('name') == args.name or s.get('host') == args.name or str(s.get('nezha_id')) == args.name), None)
-        if not target:
-            sys.exit(f'not found: {args.name}')
-        if not target.get('host') and not (target.get('ssh') or {}).get('host'):
-            sys.exit(f"no ssh host for: {args.name}")
+    runp = sub.add_parser('run')
+    runp.add_argument('name')
+    runp.add_argument('command', nargs=argparse.REMAINDER)
+    args = p.parse_args(argv)
+    print(f'inventory: {INV.absolute()}', file=sys.stderr)
+    try:
+        inv = load_inventory()
+        servers = inv['servers']
+        if args.cmd == 'list':
+            if not servers:
+                print('no servers in inventory')
+            for s in servers:
+                extra = f" nezha_id={s['nezha_id']}" if s.get('nezha_id') is not None else ''
+                print(f"{s.get('name','?')} {ssh_display(s, inv)} {s.get('role','')} id={server_id(s)}{extra}")
+            return 0
+        if args.cmd == 'health':
+            if servers:
+                prepare_known_hosts()
+            return health(servers, inv)
+        target = find_server(args.name, servers)
+        if target is None:
+            raise ValueError(f'not found or ambiguous: {args.name}')
         if not args.command:
-            sys.exit('missing command')
-        # Support both styles:
-        #   guko.py run host 'systemctl status nginx --no-pager'
-        #   guko.py run host systemctl status nginx --no-pager
-        remote = args.command[0] if len(args.command) == 1 else ' '.join(shlex.quote(x) for x in args.command)
-        subprocess.run(ssh_args(target, remote, inv=inv), check=False, env=ssh_env_for(target, inv))
+            raise ValueError('missing command')
+        remote = args.command[0] if len(args.command) == 1 else shlex.join(args.command)
+        command = ssh_args(target, remote, inv=inv)
+        prepare_known_hosts()
+        r = subprocess.run(command, check=False, env=ssh_env_for(target, inv))
+        return r.returncode if r.returncode >= 0 else 128 - r.returncode
+    except (OSError, ValueError) as exc:
+        print(f'guko: {exc}', file=sys.stderr)
+        return 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

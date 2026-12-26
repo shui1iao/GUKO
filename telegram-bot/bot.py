@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 import asyncio
+import io
+import panel_callbacks
+from contextvars import ContextVar
+import uuid
+import job_storage
 import stream_unified
 import tool_sources
 import csv
-import errno
+import copy
+import guko_inventory
 import hashlib
 import html
 import ipaddress
 import json
 import os
 import select
+import secrets
 import signal
 import re
 import subprocess
@@ -20,7 +27,9 @@ from datetime import datetime
 import urllib.request
 import shutil
 import shlex
+import guko_chart_target
 import kat_proxy
+from weakref import WeakValueDictionary
 from proxy_nodes import (
     remote_command, SNAPSHOT_EXIT, SNAPSHOT_HEADER, READ_ERROR, ProxyReadError,
     parse_snapshot, render_snapshot, snell_version_command, snapshot_command,
@@ -32,16 +41,48 @@ from urllib.parse import urlparse
 import urllib.error
 from PIL import Image, ImageDraw, ImageFont
 
-from auth import inventory_defaults, resolve_ssh, scp_from_args, ssh_args as build_ssh_args
+from auth import (
+    inventory_defaults, prepare_known_hosts, resolve_ssh, scp_from_args,
+    ssh_args as build_ssh_args, ssh_host, ssh_port, ssh_user,
+)
 
 from telegram import BotCommand, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-GUKO_VERSION = os.environ.get('GUKO_VERSION', '0.7.9').strip() or '0.7.9'
+def _build_identity(folder, environ):
+    """Version and exact source URL. Metadata is optional and never blocks startup.
+
+    Baked image metadata wins over the environment: existing .env files may
+    still pin the GUKO_VERSION of an older release.
+    """
+    build = {}
+    try:
+        loaded = json.loads((folder / 'guko-build.json').read_text(encoding='utf-8'))
+        if isinstance(loaded, dict):
+            build = {k: v.strip() for k, v in loaded.items() if isinstance(v, str)}
+    except (OSError, ValueError):
+        pass
+    version = build.get('version', '')
+    # Image: /app/version.txt. Source checkout: the parent of telegram-bot/.
+    candidates = [folder / 'version.txt']
+    if folder.name == 'telegram-bot':
+        candidates.append(folder.parent / 'version.txt')
+    for path in candidates:
+        if version:
+            break
+        try:
+            version = path.read_text(encoding='utf-8').strip()
+        except (OSError, ValueError):
+            pass
+    version = version or environ.get('GUKO_VERSION', '').strip() or 'unknown'
+    return version, environ.get('GUKO_SOURCE_URL', '').strip() or build.get('source_url', '')
+
+
+GUKO_VERSION, GUKO_SOURCE_URL = _build_identity(Path(__file__).resolve().parent, os.environ)
 DATA_DIR = Path(os.environ.get('DATA_DIR', '/data'))
-SERVERS_JSON = Path(os.environ.get('GUKO_INV') or os.environ.get('VPSPILOT_INV') or DATA_DIR / 'servers.json')
+SERVERS_JSON = guko_inventory.inventory_path()
 KULIN_BASE_URL = os.environ.get('KULIN_BASE_URL') or os.environ.get('KOMARI_BASE_URL') or ''
 KULIN_USERNAME = os.environ.get('KULIN_USERNAME') or os.environ.get('KOMARI_USERNAME') or ''
 KULIN_PASSWORD = os.environ.get('KULIN_PASSWORD') or os.environ.get('KOMARI_PASSWORD') or ''
@@ -95,13 +136,27 @@ GB5_OOM_MARKER = '__GUKO_GB5_OOM__'
 JOBS = {}
 # Short-lived, single-use, user/chat/server/protocol-bound install decisions.
 KAT_INSTALL_CONFIRMATIONS = {}
+KAT_WRITE_LOCKS = WeakValueDictionary()
 RUNNING = set()
-PENDING_NEXTTRACE = {}
-ADD_SESSIONS = {}
+ADD_SESSIONS = {}  # (chat, user) -> one pending add, edit or NextTrace step
+SESSION_TTL = 600
 HISTORY_JSON = Path(os.environ.get('HISTORY_JSON', DATA_DIR / 'history.json'))
 RESULTS_DIR = Path(os.environ.get('RESULTS_DIR', DATA_DIR / 'results'))
-# Each server/test kind only keeps the latest finished result; this stays intentionally small.
-HISTORY_LIMIT = int(os.environ.get('HISTORY_LIMIT', '500'))
+# Legacy rows stay in place. Limit only new records; protect latest complete reports.
+HISTORY_LIMIT = max(1, int(os.environ.get('HISTORY_LIMIT', '500')))
+MAX_RUNNING_JOBS = max(1, int(os.environ.get('GUKO_MAX_RUNNING_JOBS', '16')))
+JOB_SUMMARY_LIMIT = 20
+STORAGE_WARN_MIB = int(os.environ.get('GUKO_STORAGE_WARN_MIB', '0'))
+RETENTION_DAYS = {
+    'result': int(os.environ.get('GUKO_RESULT_RETENTION_DAYS', '0')),
+    'backup': int(os.environ.get('GUKO_BACKUP_RETENTION_DAYS', '0')),
+}
+_BACKGROUND_JOBS = {}
+_TASK_JID = ContextVar('job_id', default=None)
+_START_NOTICE = ContextVar('start_notice', default=(None, None))
+_READY_HISTORY = None
+_STORAGE_MESSAGE = ''
+_LAST_STORAGE_CHECK = None
 
 
 def startup_check():
@@ -139,7 +194,12 @@ def startup_check():
         raise SystemExit('安全启动检查失败：\n- ' + '\n- '.join(problems) + '\n\n请配置 .env；如确实要临时跳过，设置 ALLOW_INSECURE_STARTUP=true')
     if problems:
         print('WARNING: insecure startup allowed:\n- ' + '\n- '.join(problems), flush=True)
-    interrupted = reconcile_interrupted_history()
+    try:
+        initialize_history()
+        interrupted = reconcile_interrupted_history()
+    except (ValueError, OSError, RecursionError) as exc:
+        raise SystemExit(f'历史存储检查失败：{exc}。请核对挂载、权限和备份，未自动重置历史。') from exc
+    check_storage()
     if interrupted:
         print(f'reconciled {interrupted} interrupted task record(s)', flush=True)
 
@@ -183,91 +243,36 @@ _HISTORY_LOCK = threading.RLock()
 COMPACT_PHOTO_ONLY = os.environ.get('GUKO_COMPACT_PHOTO_ONLY', '').strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _job_state_dir():
+    # In the original Compose layout /data/history.json is a single-file bind;
+    # its siblings do NOT survive recreation, whereas results/ is persistent.
+    base = RESULTS_DIR if HISTORY_JSON.parent == DATA_DIR and RESULTS_DIR.parent == DATA_DIR else HISTORY_JSON.parent
+    return Path(os.environ.get('GUKO_HISTORY_STATE_DIR') or base / '.guko-jobs')
+
+
+def _history_journal():
+    return _job_state_dir() / (HISTORY_JSON.name + '.before-write')
+
+
 def _atomic_write_json(path: Path, payload, mode: int = 0o600):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + '\n'
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp_name, mode)
-        try:
-            os.replace(tmp_name, path)
-            return
-        except OSError as exc:
-            if exc.errno not in (errno.EBUSY, errno.EXDEV):
-                raise
-        wfd = os.open(str(path), os.O_RDWR | os.O_CREAT, mode)
-        try:
-            f = os.fdopen(wfd, 'r+', encoding='utf-8')
-        except Exception:
-            os.close(wfd)
-            raise
-        with f:
-            f.seek(0)
-            f.write(text)
-            f.truncate()
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.chmod(path, mode)
-        except OSError:
-            pass
-    finally:
-        try:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-        except OSError:
-            pass
+    job_storage.atomic_json(path, payload, mode, journal=_history_journal() if path == HISTORY_JSON else None)
 
 
 def load_inventory() -> dict:
     with _INVENTORY_LOCK:
-        if not SERVERS_JSON.exists():
-            inv = {
-                'updated_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-                'source': 'local',
-                'defaults': {
-                    'ssh': {
-                        'user': os.environ.get('GUKO_DEFAULT_USER') or os.environ.get('VPSPILOT_DEFAULT_USER') or os.environ.get('JIAOOPS_DEFAULT_USER', 'root'),
-                        'port': int(os.environ.get('GUKO_DEFAULT_PORT') or os.environ.get('VPSPILOT_DEFAULT_PORT') or os.environ.get('JIAOOPS_DEFAULT_PORT', '22')),
-                        'key': os.environ.get('GUKO_DEFAULT_KEY') or os.environ.get('VPSPILOT_DEFAULT_KEY') or os.environ.get('JIAOOPS_DEFAULT_KEY', '/data/keys/id_ed25519'),
-                    }
-                },
-                'servers': [],
-            }
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            _atomic_write_json(SERVERS_JSON, inv, 0o600)
-            return inv
-        return json.loads(SERVERS_JSON.read_text())
+        defaults = inventory_defaults()
+        return guko_inventory.read_inventory(SERVERS_JSON, missing={
+            'source': 'local',
+            'defaults': {'ssh': {k: defaults[k] for k in ('user', 'port', 'key')}},
+            'servers': [],
+        })
 
 
 def save_inventory(inv: dict):
     with _INVENTORY_LOCK:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        if SERVERS_JSON.exists():
-            backup = SERVERS_JSON.with_name(f'{SERVERS_JSON.name}.bak-{datetime.now().strftime("%Y%m%d-%H%M%S")}')
-            shutil.copy2(SERVERS_JSON, backup)
-            try:
-                os.chmod(backup, 0o600)
-            except OSError:
-                pass
-        _atomic_write_json(SERVERS_JSON, inv, 0o600)
-
-
-def next_manual_id(servers):
-    used = set()
-    for s in servers:
-        try:
-            used.add(int(server_id(s)))
-        except Exception:
-            pass
-    n = -1
-    while n in used:
-        n -= 1
-    return n
+        backup = guko_inventory.save_snapshot(SERVERS_JSON, inv, _atomic_write_json)
+    if backup:
+        register_inventory_backup(backup)
 
 
 def redact_inventory(inv: dict):
@@ -302,25 +307,11 @@ def redact_inventory(inv: dict):
 
 
 def compact_server_identifier(value, max_bytes=36):
-    text = str(value or '').strip()
-    if len(text.encode()) <= max_bytes:
-        return text
-    safe_prefix = re.sub(r'[^A-Za-z0-9_.-]+', '_', text).strip('_.-')[:20] or 'server'
-    digest = hashlib.sha256(text.encode()).hexdigest()[:12]
-    return f'{safe_prefix}-{digest}'
+    return guko_inventory.compact_server_identifier(value, max_bytes)
 
 
 def server_id(s):
-    for key in ('id', 'legacy_id', 'nezha_id'):
-        if s.get(key) is not None:
-            return compact_server_identifier(s.get(key))
-    host = str(s.get('host') or '').strip()
-    if host:
-        port = (s.get('ssh') or {}).get('port') or s.get('port')
-        safe_host = re.sub(r'[^A-Za-z0-9_.-]+', '_', host).strip('_')
-        value = f'{safe_host}-{port}' if port else safe_host
-        return compact_server_identifier(value)
-    return compact_server_identifier(s.get('name'))
+    return guko_inventory.server_id(s)
 
 
 def reorder_servers(servers, sid: str, direction: str):
@@ -328,12 +319,10 @@ def reorder_servers(servers, sid: str, direction: str):
     if offset is None:
         return None
     reordered = list(servers)
-    index = next(
-        (i for i, server in enumerate(reordered) if str(server_id(server)) == str(sid)),
-        None,
-    )
-    if index is None:
+    selected = guko_inventory.unique_server(sid, reordered)
+    if selected is None:
         return None
+    index = reordered.index(selected)
     target = index + offset
     if target < 0 or target >= len(reordered):
         return None
@@ -353,78 +342,148 @@ def move_server_by_id(sid: str, direction: str):
         return True
 
 
-def update_server_by_id(sid: str, patch: dict):
+def _validated_name(name):
+    if not isinstance(name, str) or not name.strip() or any(ord(c) < 32 for c in name):
+        raise ValueError('服务器名称无效')
+    return name.strip()
+
+
+def _apply_ssh_patch(server, patch):
+    ssh = dict(server.get('ssh') or {})
+    changes = dict(patch.get('ssh') or {})
+    if 'host' in patch:
+        if 'host' in changes and changes['host'] != patch['host']:
+            raise ValueError('SSH 地址不一致')
+        server['host'] = ssh_host(patch['host'], allow_short=True)
+        if 'host' in ssh:
+            changes['host'] = server['host']
+    elif changes.get('host') is not None:
+        server['host'] = changes['host'] = ssh_host(changes['host'], allow_short=True)
+    if changes.get('port') is not None:
+        changes['port'] = ssh_port(changes['port'])
+    if changes.get('user') is not None:
+        changes['user'] = ssh_user(changes['user'])
+    if 'auth' in changes:
+        mode = changes['auth']
+        if mode not in ('key', 'password', None):
+            raise ValueError('SSH 认证方式无效')
+        for field in ('key', 'password'):
+            if field != mode:
+                server.pop(field, None)
+                ssh.pop(field, None)
+                changes.pop(field, None)
+    for k, v in changes.items():
+        if k in ('key', 'password') and v is not None:
+            _validate_credential(v)
+        if k in ('auth', 'key', 'password', 'port', 'user'):
+            server.pop(k, None)
+        if v is None:
+            ssh.pop(k, None)
+        else:
+            ssh[k] = v
+    if changes or 'ssh' in server:
+        server['ssh'] = ssh
+
+
+def update_server_by_id(sid: str, patch: dict, *, expected_endpoint=None, expected_generation=None):
     with _INVENTORY_LOCK:
         inv = load_inventory()
-        servers = inv.get('servers') or []
-        for i, s in enumerate(servers):
-            if str(server_id(s)) == str(sid):
-                merged = dict(s)
-                ssh = dict(merged.get('ssh') or {})
-                for k in ('name', 'host', 'aliases', 'role', 'specs', 'ipv6', 'ipv6_status'):
-                    if k in patch:
-                        merged[k] = patch[k]
-                if 'ssh' in patch:
-                    ssh.update(patch['ssh'])
-                    merged['ssh'] = ssh
-                servers[i] = merged
-                inv['updated_at'] = datetime.now().astimezone().isoformat(timespec='seconds')
-                save_inventory(inv)
-                return merged
-        return None
+        servers = inv['servers']
+        original = guko_inventory.unique_server(sid, servers)
+        if original is None:
+            return None
+        before = guko_inventory.endpoint(original, inv)
+        if expected_endpoint is not None and tuple(expected_endpoint) != before:
+            return None
+        if expected_generation is not None and original.get('endpoint_generation', 0) != expected_generation:
+            return None
+        merged = dict(original)
+        for k in ('name', 'aliases', 'role', 'specs', 'ipv6', 'ipv6_status'):
+            if k in patch:
+                merged[k] = patch[k]
+        if 'name' in patch:
+            merged['name'] = _validated_name(merged['name'])
+        if 'host' in patch or 'ssh' in patch:
+            _apply_ssh_patch(merged, patch)
+        if server_id(merged) != str(sid):
+            # A legacy entry may only have a host-derived ID. Freeze the old
+            # ID on a retarget; never rekey history or rewrite other entries.
+            merged['id'] = str(sid)
+        changed = guko_inventory.endpoint(merged, inv) != before
+        if changed:
+            # Even a change A -> B -> A invalidates a probe begun at the first A.
+            merged['endpoint_generation'] = original.get('endpoint_generation', 0) + 1
+            guko_inventory.invalidate_caches(merged, inv, changed=True)
+        if changed or 'name' in patch or 'aliases' in patch:
+            guko_inventory.check_conflicts(merged, inv, replacing=original)
+        servers[servers.index(original)] = merged
+        inv['updated_at'] = iso_now()
+        save_inventory(inv)
+        return merged
 
 
 def delete_server_by_id(sid: str):
     with _INVENTORY_LOCK:
         inv = load_inventory()
-        servers = inv.get('servers') or []
-        kept = []
-        removed = None
-        for s in servers:
-            if str(server_id(s)) == str(sid):
-                removed = s
-            else:
-                kept.append(s)
+        removed = guko_inventory.unique_server(sid, inv['servers'])
         if removed is None:
             return None
-        inv['servers'] = kept
-        inv['updated_at'] = datetime.now().astimezone().isoformat(timespec='seconds')
+        inv['servers'].remove(removed)
+        inv['updated_at'] = iso_now()
         save_inventory(inv)
         return removed
 
 
-def upsert_server(item: dict):
-    with _INVENTORY_LOCK:
-        inv = load_inventory()
-        servers = inv.setdefault('servers', [])
-        q = {str(x).lower() for x in [item.get('name'), str(item.get('id') or item.get('legacy_id') or '')] if x}
-        q.update(str(x).lower() for x in (item.get('aliases') or []))
-        item_host = str(item.get('host') or '').lower()
-        item_port = (item.get('ssh') or {}).get('port') or item.get('port')
-        replaced = False
-        for i, old in enumerate(servers):
-            fields = {str(x).lower() for x in [old.get('name'), str(old.get('id') or old.get('legacy_id') or '')] if x}
-            fields.update(str(x).lower() for x in (old.get('aliases') or []))
-            old_host = str(old.get('host') or '').lower()
-            old_port = (old.get('ssh') or {}).get('port') or old.get('port')
-            same_endpoint = item_host and old_host == item_host and (not item_port or not old_port or str(item_port) == str(old_port))
-            if (q & fields) or same_endpoint:
-                item.setdefault('id', old.get('id') or old.get('legacy_id') or next_manual_id(servers))
-                item.setdefault('state', old.get('state') or {})
-                merged = dict(old)
-                merged.update(enrich_server_geo(item))
-                servers[i] = merged
-                replaced = True
-                break
-        if not replaced:
-            item.setdefault('id', next_manual_id(servers))
+def _stage_new_servers(items, inv):
+    staged = []
+    conflicts = []
+    for number, original in enumerate(items, 1):
+        item = copy.deepcopy(original)
+        try:
+            if any(k in item for k in ('id', 'legacy_id', 'nezha_id')):
+                raise ValueError('新增服务器不能指定旧 ID')
+            item['name'] = _validated_name(item.get('name'))
+            cfg = resolve_ssh(item, inv)
+            ssh_host(cfg['host'], allow_short=True)
+            ssh_user(cfg['user'])
+            if cfg['auth'] == 'password' and not cfg['password']:
+                raise ValueError('缺少 SSH 密码')
+            item['id'] = guko_inventory.allocate_id(inv)
             item.setdefault('role', 'manual')
             item.setdefault('source', 'local-manual')
             item.setdefault('state', {})
-            servers.append(enrich_server_geo(item))
-        inv['updated_at'] = datetime.now().astimezone().isoformat(timespec='seconds')
+            guko_inventory.check_conflicts(item, inv)
+            inv['servers'].append(item)
+            staged.append(item)
+        except ValueError as exc:
+            conflicts.append(f'第 {number} 项：{exc}')
+    if conflicts:
+        raise ValueError('；'.join(conflicts))
+    return staged
+
+
+def upsert_servers(items):
+    # Preflight the entire batch without writing. No network call in a lock;
+    # repeat the collision check against the latest inventory at commit time.
+    items = copy.deepcopy(list(items))
+    if not items:
+        return []
+    snapshot = load_inventory()
+    _stage_new_servers(items, copy.deepcopy(snapshot))
+    for item in items:
+        enrich_server_geo(item, snapshot)
+    with _INVENTORY_LOCK:
+        inv = load_inventory()
+        if inventory_defaults(inv) != inventory_defaults(snapshot):
+            raise ValueError('默认 SSH 配置已变更，请重新确认')
+        staged = _stage_new_servers(items, inv)
+        inv['updated_at'] = iso_now()
         save_inventory(inv)
-        return item, 'updated' if replaced else 'added'
+        return staged
+
+
+def upsert_server(item: dict):
+    return upsert_servers([item])[0], 'added'
 
 
 def ssh_config(s):
@@ -641,8 +700,9 @@ def kulin_geo_map():
 
 
 def geolocate_host(host, timeout=4):
-    ip = extract_ipv4(host or '')
-    if not ip:
+    try:
+        ip = str(ipaddress.IPv4Address(host))
+    except ValueError:
         return None
     # Keep GUKO's country flags aligned with Kulin/Komari. Its panel writes
     # server.region from the currently configured GeoIP provider, so prefer
@@ -668,13 +728,19 @@ def geolocate_host(host, timeout=4):
     return None
 
 
-def enrich_server_geo(item):
+_GEO_LOCK = threading.Lock()
+
+
+def enrich_server_geo(item, inv=None):
     if item.get('country'):
-        item['country'] = str(item.get('country')).lower()
+        item['country'] = str(item['country']).lower()
         return item
-    code = geolocate_host(item.get('host'))
+    endpoint = guko_inventory.endpoint(item, inv)
+    with _GEO_LOCK:
+        code = geolocate_host(endpoint[0])
     if code:
         item['country'] = code
+        item['country_endpoint'] = list(endpoint)
     return item
 
 
@@ -739,30 +805,43 @@ async def send_running_notice(bot, chat_id, s, task):
 
 
 async def bot_task_started_notice(bot, chat_id, s, task, started=True):
-    if started:
-        await bot.send_message(chat_id, running_text(s, task), parse_mode=ParseMode.HTML)
-    else:
-        await bot.send_message(chat_id, f'这个任务已经在运行中：{safe(s.get("name"))} {task}', parse_mode=ParseMode.HTML)
+    jid, reason = _START_NOTICE.get()
+    _START_NOTICE.set((None, None))
+    try:
+        if started:
+            await send_running_notice(bot, chat_id, s, task)
+        else:
+            await bot.send_message(chat_id, (reason or '这个任务已经在运行中') + f'：{safe(s.get("name"))} {task}', parse_mode=ParseMode.HTML)
+    except Exception:
+        if started and jid:
+            _record_notice_error(jid)
+        else:
+            print('任务启动提示发送失败', flush=True)
 
 
 def is_valid_hostname(value):
-    text = str(value or '').strip()
-    if not text or len(text) > 253 or ' ' in text:
+    try:
+        ssh_host(value)
+    except ValueError:
         return False
-    if is_ipv4(text):
-        return True
-    return bool(re.match(r'^[A-Za-z0-9.-]+$', text) and '.' in text)
+    return True
 
 
 def parse_host_port(text):
     raw = str(text or '').strip()
-    if not raw:
-        return '', None
-    if raw.count(':') == 1 and not raw.startswith('['):
-        host, port = raw.rsplit(':', 1)
-        if port.isdigit():
-            return host.strip(), int(port)
-    return raw, None
+    if raw.startswith('['):
+        match = re.fullmatch(r'\[([^]]+)\](?::([^:]+))?', raw)
+        if not match:
+            raise ValueError('SSH 地址格式不正确')
+        try:
+            host = str(ipaddress.IPv6Address(match[1]))
+        except ValueError:
+            raise ValueError('IPv6 地址无效') from None
+        return ssh_host(host), ssh_port(match[2]) if match[2] else None
+    if raw.count(':') == 1:
+        host, port = raw.split(':')
+        return ssh_host(host), ssh_port(port)
+    return ssh_host(raw), None
 
 
 async def resolve_tool(jid, resolver, *args):
@@ -783,7 +862,9 @@ def tool_source_html(item):
 
 
 def stream_source_offer(job):
-    return tool_source_html(job) + f'\nGUKO对应源：https://github.com/shui1iao/GUKO/releases/download/v{GUKO_VERSION}/guko-v{GUKO_VERSION}-source.zip'
+    # Never advertise an unrelated public tag for a local/modified build.
+    offer = safe(GUKO_SOURCE_URL) if GUKO_SOURCE_URL else '本地构建，请向部署者获取此版本完整源码'
+    return tool_source_html(job) + f'\nGUKO对应源：{offer}'
 
 
 def source_repo(kind):
@@ -850,35 +931,51 @@ def script_command_html(kind, **kwargs):
 
 
 def find_server(name: str, servers: Iterable[dict]):
-    q = name.lower()
-    for s in servers:
-        fields = [s.get('name'), s.get('host'), str(server_id(s))]
-        fields += s.get('aliases') or []
-        if any((f or '').lower() == q for f in fields):
-            return s
-    for s in servers:
-        fields = [s.get('name'), s.get('host')] + (s.get('aliases') or [])
-        if any(q in (f or '').lower() for f in fields):
-            return s
-    return None
+    """Typed commands only; buttons use find_server_by_id. Exact labels win and
+    a partial label must identify exactly one server, never the first of several."""
+    records = list(servers)
+    exact = guko_inventory.find_server(name, records)
+    q = str(name or '').strip().casefold()
+    if exact or not q:
+        return exact
+    matches = [s for s in records if any(q in label for label in guko_inventory._labels(s))]
+    # Several exact owners also match here, so ambiguity still returns nothing.
+    return guko_inventory.unique_server(server_id(matches[0]), records) if len(matches) == 1 else None
 
 
 def find_server_by_id(sid: str):
-    return find_server(sid, load_inventory().get('servers', []))
+    return guko_inventory.unique_server(sid, load_inventory()['servers'])
 
 
 def server_button_label(s):
     return f"{country_flag(s.get('country'))} {s.get('name')}"
 
 
-def main_menu_markup():
+def _page(servers, page, size, action):
+    pages = max(1, (len(servers) + size - 1) // size)
+    page = max(0, min(page, pages - 1))
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton('上一页', callback_data=f'{action}:{page-1}'))
+    if pages > 1:
+        nav.append(InlineKeyboardButton(f'{page+1}/{pages}', callback_data='sort:stay'))
+    if page+1 < pages:
+        nav.append(InlineKeyboardButton('下一页', callback_data=f'{action}:{page+1}'))
+    return page * size, nav
+
+
+def main_menu_markup(page=0):
     servers = load_inventory().get('servers', [])
+    start, nav = _page(servers, page, 40, 'listpage')
+    servers = servers[start:start+40]
     rows = []
     for i in range(0, len(servers), 2):
         rows.append([
             InlineKeyboardButton(server_button_label(s), callback_data=f"srv:{server_id(s)}")
             for s in servers[i:i+2]
         ])
+    if nav:
+        rows.append(nav)
     rows.append([
         InlineKeyboardButton('➕ 添加服务器', callback_data='add:start'),
         InlineKeyboardButton('📥 批量导入', callback_data='add:bulk'),
@@ -887,16 +984,19 @@ def main_menu_markup():
     return InlineKeyboardMarkup(rows)
 
 
-def server_sort_markup(servers):
+def server_sort_markup(servers, page=0):
     rows = []
     last = len(servers) - 1
-    for index, server in enumerate(servers):
+    start, nav = _page(servers, page, 24, 'sortpage')
+    for index, server in enumerate(servers[start:start+24], start):
         sid = server_id(server)
         rows.append([
             InlineKeyboardButton(f'{index + 1}. {server.get("name") or sid}', callback_data='sort:stay'),
             InlineKeyboardButton('⬆️', callback_data=f'sort:up:{sid}' if index > 0 else 'sort:stay'),
             InlineKeyboardButton('⬇️', callback_data=f'sort:down:{sid}' if index < last else 'sort:stay'),
         ])
+    if nav:
+        rows.append(nav)
     rows.append([InlineKeyboardButton('↩️ 返回服务器列表', callback_data='act:list')])
     return InlineKeyboardMarkup(rows)
 
@@ -905,61 +1005,94 @@ def server_has_ipv6(s):
     return bool(s.get('ipv6') and str(s.get('ipv6')).strip() not in ('-', 'None'))
 
 
-def add_start_markup():
+def _step_markup(sess, rows):
+    # These nonces scope the displayed actions to THIS input step, independently
+    # of transport-level callback expiry. Only the current prompt can advance it.
+    if sess is not None:
+        sess['actions'] = {action for row in rows for _, action in row}
+    token = sess['token'] if sess is not None else 'inactive'
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton('➕ 添加单台', callback_data='add:one')],
-        [InlineKeyboardButton('📥 批量导入', callback_data='add:bulk')],
-        [InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')],
+        [InlineKeyboardButton(label, callback_data=f'{action}:{token}') for label, action in row]
+        for row in rows
     ])
 
 
-def add_auth_markup():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton('♻️ 沿用默认密钥/配置', callback_data='addauth:default')],
-        [InlineKeyboardButton('📁 使用已有密钥路径', callback_data='addauth:keypath')],
-        [InlineKeyboardButton('🔑 上传/粘贴新私钥', callback_data='addauth:key')],
-        [InlineKeyboardButton('🔐 使用密码', callback_data='addauth:password')],
-        [InlineKeyboardButton('📦 先只保存，不测试登录', callback_data='addauth:skip')],
-        [InlineKeyboardButton('❌ 取消', callback_data='add:cancel')],
+_CANCEL = [('❌ 取消', 'add:cancel')]
+_BACK = [('↩️ 返回操作面板', 'add:back')]
+
+
+def add_start_markup(sess):
+    return _step_markup(sess, [
+        [('➕ 添加单台', 'add:one')],
+        [('📥 批量导入', 'add:bulk')],
+        [('↩️ 返回列表', 'add:back')],
     ])
 
 
-def bulk_mode_markup():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton('✅ 全部同一个端口', callback_data='bulkport:same')],
-        [InlineKeyboardButton('🧩 每台自己写端口', callback_data='bulkport:per')],
-        [InlineKeyboardButton('❌ 取消', callback_data='add:cancel')],
+def add_auth_markup(sess):
+    return _step_markup(sess, [
+        [('♻️ 使用默认密钥', 'addauth:default')],
+        [('📁 使用已有密钥路径', 'addauth:keypath')],
+        [('🔑 上传/粘贴新私钥', 'addauth:key')],
+        [('🔐 使用密码', 'addauth:password')],
+        [('📦 不测试登录（仍经 SSH 探测 IPv6）', 'addauth:skip')],
+        _CANCEL,
     ])
 
 
-def bulk_auth_markup():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton('🔑 全部同一把密钥', callback_data='bulkauth:key')],
-        [InlineKeyboardButton('🔐 全部同一个密码', callback_data='bulkauth:password')],
-        [InlineKeyboardButton('🧩 每台自己写认证', callback_data='bulkauth:per')],
-        [InlineKeyboardButton('📦 先只导入，不测试登录', callback_data='bulkauth:skip')],
-        [InlineKeyboardButton('❌ 取消', callback_data='add:cancel')],
+def bulk_mode_markup(sess):
+    return _step_markup(sess, [
+        [('✅ 全部同一个端口', 'bulkport:same')],
+        [('🧩 每台自己写端口', 'bulkport:per')],
+        _CANCEL,
+    ])
+
+
+def bulk_auth_markup(sess):
+    return _step_markup(sess, [
+        [('🔑 全部同一把密钥', 'bulkauth:key')],
+        [('🔐 全部同一个密码', 'bulkauth:password')],
+        [('🧩 每台自己写认证', 'bulkauth:per')],
+        [('📦 不测试登录（仍经 SSH 探测 IPv6）', 'bulkauth:skip')],
+        _CANCEL,
     ])
 
 
 def add_help_text():
     return (
         '➕ <b>添加服务器</b>\n\n'
-        '可以单台添加，也可以批量导入。\n'
-        '支持：不同端口、不同用户名、沿用默认密钥、已有密钥路径、上传私钥、密码登录。'
+        '仅新增，不覆盖已有服务器。修改已有配置请从服务器面板选择“编辑”。\n'
+        '未填写的用户和端口继承默认设置。保存后会通过 SSH 探测 IPv6。\n'
+        '操作限时 10 分钟。请勿在群聊中发送密码或私钥。'
     )
 
 
 def bulk_help_text():
     return (
         '📥 <b>批量导入服务器</b>\n\n'
-        '先选端口策略，再选认证策略。\n\n'
-        '每行格式：\n'
-        '<code>名称 IP 用户</code>\n'
-        '<code>名称 IP:端口 用户</code>\n\n'
-        '如果选择“每台自己写认证”，每行可以写：\n'
-        '<code>名称 IP 端口 用户 key:/data/keys/a</code>\n'
-        '<code>名称 IP 端口 用户 password:你的密码</code>'
+        '仅新增；有格式错误或名称、别名、端点等冲突时整批不导入。\n'
+        '省略用户或端口则继承默认设置。导入后通过 SSH 探测 IPv6。\n'
+        '操作限时 10 分钟。请勿在群聊中发送密码或私钥。\n\n'
+        '先选择端口策略，再选择认证方式。'
+    )
+
+
+def bulk_lines_text(sess):
+    port = sess.get('same_port')
+    if port is not None:
+        note = f'统一端口 {port}，不要在地址或单独一列再写端口。'
+        fmt, example = '名称 IP [用户]', 'hk-01 192.0.2.1 admin'
+    else:
+        note = '端口可单列或写成 IP:端口，勿重复。'
+        fmt, example = '名称 IP [端口] [用户]', 'hk-01 192.0.2.1 2222 admin'
+    if sess['auth_mode'] == 'per':
+        fmt += ' key:路径或password:密码'
+        example += ' key:/data/keys/hk-01'
+        note += '每行末尾必须指定一种认证，例如 <code>password:你的密码</code>。'
+    return (
+        '请发送服务器列表，每行一台，地址也可用域名。\n'
+        f'{note}\n格式：<code>{fmt}</code>\n例：<code>{example}</code>\n'
+        '含空格的字段请用引号括起。整批新增，不另做登录测试，仍通过 SSH 探测 IPv6。'
     )
 
 
@@ -1247,8 +1380,7 @@ def stored_ipv6_status(s):
 
 
 def ssh_endpoint(s):
-    cfg = ssh_config(s)
-    return cfg.get('host'), cfg.get('port')
+    return guko_inventory.endpoint(s, load_inventory())
 
 
 def update_ipv6_from_output(s, output, *, expected_endpoint=None):
@@ -1270,15 +1402,13 @@ def update_ipv6_from_output(s, output, *, expected_endpoint=None):
         if not ip.is_global:
             return None
         available, address, reason = True, str(ip), '已记录 IPv6 可用，实际测试时更新状态。'
-    # Reload only the matching endpoint; don't overwrite a retargeted/deleted node.
-    current = find_server_by_id(server_id(s))
-    if (not current or current.get('host') != s.get('host')
-            or ssh_endpoint(current) != (expected_endpoint or ssh_endpoint(s))):
-        return None
+    endpoint = expected_endpoint or ssh_endpoint(s)
     patch = {'ipv6': address, 'ipv6_status': {
         'available': available, 'reason': reason, 'checked_at': iso_now(),
+        'endpoint': list(endpoint),
     }}
-    updated = update_server_by_id(server_id(s), patch)
+    updated = update_server_by_id(server_id(s), patch, expected_endpoint=endpoint,
+                                  expected_generation=s.get('endpoint_generation', 0))
     if updated is None:
         return None
     s.update(patch)
@@ -1389,11 +1519,86 @@ def validate_nodequality_work_dir(work_dir):
     return work_dir
 
 
+# Only the verified NodeQuality Bash process reads this file. Do not patch the
+# upstream script or put a curl executable on the system or BenchOs PATH.
+_NQ_GUARD = r'''
+_guko_dir=${BASH_ENV%/*}
+unset BASH_ENV
+_guko_get() {
+    local name=$1 url=$2 dest="$_guko_dir/$1"
+    command curl -q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+        --max-time 60 --max-filesize 4194304 --retry 5 --retry-connrefused --retry-max-time 120 \
+        -o "$dest" "$url" </dev/null || { echo "GUKO_NQ_DOWNLOAD=$name" >&2; exit 65; }
+    # swap.sh is sourced and starts with a comment, not an interpreter line.
+    if [[ -s $dest && $(wc -c < "$dest") -le 4194304 ]] &&
+       { head -n 1 "$dest" | grep -Eq '^#!.*(bash|/sh)([[:space:]]|$)' ||
+         { [[ $name == swap ]] && grep -Eq '^[[:space:]]*(function[[:space:]]+)?[a-zA-Z_][a-zA-Z_0-9]*[[:space:]]*\(\)' "$dest"; }; } &&
+       grep -Eq '^[[:space:]]*[^#[:space:]]' "$dest" &&
+       ! head -c 1024 "$dest" | grep -Eiq '^[[:space:]]*<(\?xml|!doctype|html|head|body|error)' &&
+       bash -n "$dest" </dev/null 2>/dev/null; then return 0; fi
+    echo "GUKO_NQ_INVALID=$name" >&2; exit 65
+}
+_guko_prefix=https://raw.githubusercontent.com/LloydAsp/NodeQuality/refs/heads/main/part
+_guko_get swap "$_guko_prefix/swap.sh"
+_guko_get header "$_guko_prefix/header.sh"
+if (( GUKO_NQ_MASK & 1 )); then _guko_get hardware https://Hardware.Check.Place; fi
+if (( GUKO_NQ_MASK & 2 )); then _guko_get ip https://IP.Check.Place; fi
+if (( GUKO_NQ_MASK & 12 )); then _guko_get net https://Net.Check.Place; fi
+
+# At the official upload boundary the per-task files still exist. Check the
+# selected pairs before upstream deletes BenchOs, never use another task's logs.
+_guko_results() {
+    local name base bit=1 valid=0
+    for name in hardware_quality ip_quality net_quality backroute_trace; do
+        if (( GUKO_NQ_MASK & bit )); then
+            base="${result_directory:?}/$name"
+            if [[ -f $base.log && ! -L $base.log && -s $base.log && -f $base.json && ! -L $base.json && -s $base.json ]] &&
+               LC_ALL=C grep -q '[^[:space:]]' "$base.log" &&
+               LC_ALL=C grep -Eq '^[[:space:]]*(\{|\[)' "$base.json" &&
+               LC_ALL=C grep -q '[[:alnum:]]' "$base.json"; then
+                valid=$((valid | bit))
+                if [[ -n ${GUKO_NQ_COPY:-} && $GUKO_NQ_MASK != 15 ]]; then
+                    head -c 2097153 -- "$base.log" > "$GUKO_NQ_COPY/$name.log" || :
+                fi
+            fi
+        fi
+        bit=$((bit * 2))
+    done
+    printf '\nGUKO_NQ_RESULTS=%d\n' "$valid" >&2
+    (( valid != 0 ))
+}
+curl() {
+    local name
+    if [[ $# == 2 && ( $1 == -sL || $1 == -Ls ) ]]; then
+        case "$2" in
+            "$_guko_prefix/swap.sh") name=swap ;;
+            "$_guko_prefix/header.sh") name=header ;;
+            https://Hardware.Check.Place) name=hardware ;;
+            https://IP.Check.Place) name=ip ;;
+            https://Net.Check.Place) name=net ;;
+            *) echo 'GUKO_NQ_INVALID=unknown' >&2; return 65 ;;
+        esac
+        [[ -s $_guko_dir/$name ]] || { echo "GUKO_NQ_INVALID=$name" >&2; return 65; }
+        # A reader that exits early only breaks the pipe; the script was valid.
+        cat -- "$_guko_dir/$name" 2>/dev/null
+    elif [[ $1 == '-L#o' && $2 == BenchOs.tar.gz ]]; then
+        command curl -q -f --retry 3 --retry-connrefused --connect-timeout 15 --max-time 300 \
+            --retry-max-time 300 --proto '=https' --proto-redir '=https' "$@" ||
+            { echo 'GUKO_NQ_DOWNLOAD=BenchOs' >&2; exit 65; }
+    else
+        if [[ $1 == -X && $2 == POST && ${!#} == https://api.nodequality.com/api/v1/record ]]; then
+            _guko_results || return 65
+        fi
+        command curl "$@"
+    fi
+}
+'''
+
+
 def nodequality_remote_command(s, mask=NQ_ALL_MASK, ip_mode='4', *, work_dir=None, source):
-    # This path is generated by the task, never parsed from remote stdout.
-    # Official -d nests its timestamp directory here; preserve only four logs
-    # before upstream removes BenchOs. Never search old .nodequality directories.
-    log_setup = log_patch = dir_arg = ''
+    if type(mask) is not int or not 1 <= mask <= NQ_ALL_MASK:
+        raise ValueError('请选择有效的 NodeQuality 检测项')
+    log_setup = dir_arg = ''
     if work_dir is not None:
         validate_nodequality_work_dir(work_dir)
         quoted = shlex.quote(work_dir)
@@ -1415,10 +1620,13 @@ def nodequality_remote_command(s, mask=NQ_ALL_MASK, ip_mode='4', *, work_dir=Non
         "set -e; export TERM=xterm-256color; cd /root; "
         + ensure_curl
         + log_setup
-        + "script=$(mktemp /root/nodequality.XXXXXX.sh); "
-        + "trap 'rm -f -- \"$script\"' EXIT HUP INT TERM; "
+        + 'private=$(mktemp -d /root/guko-nq.XXXXXXXX); script="$private/main.sh"; '
+        + 'trap \'rm -f -- "$script" "$private/guard" "$private/swap" "$private/header" '
+          '"$private/hardware" "$private/ip" "$private/net"; rmdir -- "$private"\' EXIT; '
         + tool_sources.shell_download(source, '"$script"')
-        + "printf %b " + shlex.quote(answers) + " | bash \"$script\" " + ipv_arg + dir_arg
+        + 'bash -n "$script" >/dev/null 2>&1 || { echo GUKO_NQ_INVALID=main; exit 65; }; '
+        + "printf '%s' " + shlex.quote(_NQ_GUARD) + ' > "$private/guard"; '
+        + 'printf %b ' + shlex.quote(answers) + f' | GUKO_NQ_COPY={work_dir or ""} GUKO_NQ_MASK={mask} BASH_ENV="$private/guard" bash "$script" ' + ipv_arg + dir_arg
     )
 
 
@@ -1488,21 +1696,11 @@ def ssh_env_for(s):
 
 
 async def run_cmd(args, timeout=60, env=None):
-    proc = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        env=env,
-    )
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return 124, '命令超时'
-    return proc.returncode, out.decode(errors='replace')
+    return await run_subprocess(args, timeout=timeout, env=env)
 
 
 def ssh_args(s, remote, *, tty=False):
+    prepare_known_hosts()
     return build_ssh_args(s, remote, tty=tty, inv=load_inventory())
 
 
@@ -1563,16 +1761,20 @@ def format_server_specs(specs):
     return ' · '.join(parts)
 
 
-def cache_server_specs(s, specs):
+def cache_server_specs(s, specs, *, expected_endpoint=None):
     if not isinstance(specs, dict) or not specs:
         return None
     payload = dict(specs)
     payload['cached_at'] = iso_now()
-    return update_server_by_id(str(server_id(s)), {'specs': payload})
+    endpoint = expected_endpoint or ssh_endpoint(s)
+    payload['endpoint'] = list(endpoint)
+    return update_server_by_id(server_id(s), {'specs': payload}, expected_endpoint=endpoint,
+                               expected_generation=s.get('endpoint_generation', 0))
 
 
 async def read_server_specs(s, timeout=8):
     try:
+        endpoint = ssh_endpoint(s)
         code, out = await run_cmd(ssh_args(s, server_specs_remote_script(), tty=False), timeout=timeout, env=ssh_env_for(s))
         if code != 0:
             return None
@@ -1588,7 +1790,8 @@ async def read_server_specs(s, timeout=8):
         }
         if not any(specs.values()):
             return None
-        cache_server_specs(s, specs)
+        if cache_server_specs(s, specs, expected_endpoint=endpoint) is None:
+            return None
         return specs
     except Exception:
         return None
@@ -1605,168 +1808,358 @@ async def server_detail_text_with_specs(s):
     return text
 
 
+def _validate_credential(value):
+    if not isinstance(value, str) or not value.strip() or any(c in value for c in '\0\r\n'):
+        raise ValueError('SSH 认证字段为空或格式不正确')
+
+
 def build_server_item(name, host, user, port, auth_kind=None, password=None, key=None):
-    item = {
-        'name': name,
-        'host': host,
-        'role': 'manual',
-        'source': 'local-manual',
-        'ssh': {
-            'user': user or 'root',
-            'port': int(port or 22),
-        },
+    ssh = {}
+    if user is not None:
+        ssh['user'] = ssh_user(user)
+    if port is not None:
+        ssh['port'] = ssh_port(port)
+    if auth_kind in ('password', 'key'):
+        value = password if auth_kind == 'password' else key
+        _validate_credential(value)
+        ssh.update({'auth': auth_kind, auth_kind: value})
+    elif auth_kind not in (None, 'default', 'skip'):
+        raise ValueError('SSH 认证方式无效')
+    return {
+        'name': _validated_name(name), 'host': ssh_host(host),
+        'role': 'manual', 'source': 'local-manual', 'ssh': ssh,
     }
-    if auth_kind == 'password':
-        item['ssh']['auth'] = 'password'
-        item['ssh']['password'] = password or ''
-    elif auth_kind == 'key':
-        item['ssh']['auth'] = 'key'
-        item['ssh']['key'] = key or ''
-    elif auth_kind == 'default':
-        item['ssh']['auth'] = 'key'
-    return enrich_server_geo(item)
 
 
 def parse_bulk_lines(text, *, same_port=None, auth_mode='skip', shared_auth=None):
-    items = []
-    errors = []
+    items, errors = [], []
     for lineno, raw in enumerate((text or '').splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
         try:
             parts = shlex.split(line)
-        except Exception as e:
-            errors.append(f'第 {lineno} 行解析失败：{e}')
-            continue
-        if len(parts) < 2:
-            errors.append(f'第 {lineno} 行字段太少')
-            continue
-        name = parts[0]
-        host, embedded_port = parse_host_port(parts[1])
-        idx = 2
-        port = same_port or embedded_port
-        if port is None and idx < len(parts) and parts[idx].isdigit():
-            port = int(parts[idx]); idx += 1
-        user = 'root'
-        if idx < len(parts) and not parts[idx].startswith(('key:', 'password:', 'auth:')):
-            user = parts[idx]; idx += 1
-        if not port:
-            port = 22
-        if not is_valid_hostname(host):
-            errors.append(f'第 {lineno} 行 IP/域名不正确：{host}')
-            continue
-        auth_kind = None
-        password = None
-        key = None
-        if auth_mode == 'key':
-            auth_kind, key = 'key', shared_auth
-        elif auth_mode == 'password':
-            auth_kind, password = 'password', shared_auth
-        elif auth_mode == 'per':
-            for token in parts[idx:]:
-                if token.startswith('key:'):
-                    auth_kind, key = 'key', token[4:]
-                elif token.startswith('password:'):
-                    auth_kind, password = 'password', token[9:]
-            if not auth_kind:
-                errors.append(f'第 {lineno} 行缺少 key: 或 password:')
-                continue
-        item = build_server_item(name, host, user, port, auth_kind, password, key)
-        items.append(item)
+            if len(parts) < 2:
+                raise ValueError('字段太少')
+            name, address, *fields = parts
+            host, port = parse_host_port(address)
+            if same_port is not None:
+                if port is not None:
+                    raise ValueError('统一端口时请勿另填端口')
+                port = ssh_port(same_port)
+            if fields and fields[0].isdigit():
+                if port is not None:
+                    raise ValueError('端口重复，统一端口时请勿另填端口')
+                port = ssh_port(fields.pop(0))
+            user = None
+            if fields and not fields[0].startswith(('key:', 'password:')):
+                user = ssh_user(fields.pop(0))
+            kind, credential = auth_mode, shared_auth
+            if auth_mode == 'per':
+                if len(fields) != 1 or not fields[0].startswith(('key:', 'password:')):
+                    raise ValueError('请提供唯一的 key: 或 password: 字段')
+                kind, credential = fields.pop().split(':', 1)
+            if fields:
+                raise ValueError('存在多余字段')
+            item = build_server_item(name, host, user, port, kind,
+                                     password=credential if kind == 'password' else None,
+                                     key=credential if kind == 'key' else None)
+            items.append(item)
+        except ValueError as exc:
+            errors.append(f'第 {lineno} 行：{exc}')
     return items, errors
 
 
 def save_private_key(chat_id, content, filename='id_key'):
-    text = content.decode(errors='replace') if isinstance(content, bytes) else str(content or '')
-    if 'PRIVATE KEY' not in text:
-        raise ValueError('没有识别到 PRIVATE KEY 内容')
-    KEYS_DIR.mkdir(parents=True, exist_ok=True)
+    text = content.decode() if isinstance(content, bytes) else str(content or '')
+    text = text.strip()
+    if len(text) > 128 * 1024 or not re.fullmatch(
+        r'-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----\r?\n.+?\r?\n-----END \1-----', text, re.S
+    ):
+        raise ValueError('私钥需要完整且匹配的 BEGIN/END 标记。')
+    KEYS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     safe_name = safe_target(filename).replace('.', '_')[:40] or 'id_key'
-    path = KEYS_DIR / f'{chat_id}-{int(time.time())}-{safe_name}.pem'
-    path.write_text(text.strip() + '\n')
-    os.chmod(path, 0o600)
-    return str(path)
+    # Exclusive creation at 0600: two uploads in the same second must never
+    # overwrite a key that a different server or conversation already uses.
+    fd, path = tempfile.mkstemp(prefix=f'{chat_id}-{safe_name}-', suffix='.pem', dir=KEYS_DIR)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text + '\n')
+    except Exception:
+        Path(path).unlink(missing_ok=True)
+        raise
+    return path
 
 
-def edit_markup(s):
+def edit_markup(s, sess=None):
     sid = server_id(s)
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton('改名称', callback_data=f'editfield:{sid}:name'), InlineKeyboardButton('改主机/IP', callback_data=f'editfield:{sid}:host')],
-        [InlineKeyboardButton('改端口', callback_data=f'editfield:{sid}:port'), InlineKeyboardButton('改用户', callback_data=f'editfield:{sid}:user')],
-        [InlineKeyboardButton('改密钥路径', callback_data=f'editfield:{sid}:key'), InlineKeyboardButton('改密码', callback_data=f'editfield:{sid}:password')],
-        [InlineKeyboardButton('改为默认密钥', callback_data=f'editdefault:{sid}')],
-        [InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')],
+    return _step_markup(sess, [
+        [('改名称', f'editfield:{sid}:name'), ('改主机/IP', f'editfield:{sid}:host')],
+        [('改端口', f'editfield:{sid}:port'), ('改用户', f'editfield:{sid}:user')],
+        [('改密钥路径', f'editfield:{sid}:key'), ('改密码', f'editfield:{sid}:password')],
+        [('改为默认密钥', f'editdefault:{sid}')],
+        _BACK,
     ])
 
 
-def add_session(chat_id, **data):
-    cur = ADD_SESSIONS.setdefault(chat_id, {})
-    cur.update(data)
-    return cur
+def _session_key(update):
+    chat = getattr(update, 'effective_chat', None)
+    user = getattr(update, 'effective_user', None)
+    return (chat.id, user.id) if chat and user else None
 
 
-def clear_add_session(chat_id):
-    ADD_SESSIONS.pop(chat_id, None)
+def _discard_upload(sess):
+    # Only files exclusively created for this uncommitted session are eligible.
+    path = sess.pop('pending_key', None)
+    if path:
+        Path(path).unlink(missing_ok=True)
+
+
+def _expire_session(key, token):
+    sess = ADD_SESSIONS.get(key)
+    if sess and sess['token'] == token:
+        ADD_SESSIONS.pop(key)
+        sess['timer'].cancel()
+        _discard_upload(sess)
+
+
+def clear_add_session(update):
+    key = _session_key(update)
+    sess = ADD_SESSIONS.get(key)
+    if sess:
+        _expire_session(key, sess['token'])
+
+
+def _active_session(update):
+    key = _session_key(update)
+    sess = ADD_SESSIONS.get(key)
+    if not sess:
+        return None
+    if (time.monotonic() >= sess['expires'] or not allowed(update)
+            or (sess['step'] != 'nexttrace' and not is_admin(update))):
+        clear_add_session(update)
+        return None
+    return sess
+
+
+def add_session(update, step, previous=None, **data):
+    key = _session_key(update)
+    if not key or not allowed(update) or (step != 'nexttrace' and not is_admin(update)):
+        raise ValueError('无权开始操作。')
+    if previous is None:
+        clear_add_session(update)
+        sess = {'expires': time.monotonic() + SESSION_TTL}
+    else:
+        if _active_session(update) is not previous:
+            raise ValueError('操作已失效。')
+        previous['timer'].cancel()
+        sess = dict(previous)
+    # A new object and nonce on every transition also invalidate in-flight
+    # downloads and prompts from earlier steps in the very same workflow.
+    token = secrets.token_urlsafe(6)
+    timer = asyncio.get_running_loop().call_later(sess['expires'] - time.monotonic(), _expire_session, key, token)
+    sess.update(data, step=step, token=token, timer=timer, actions=set(), prompt_id=None)
+    ADD_SESSIONS[key] = sess
+    return sess
+
+
+async def _prompt(update, sess, text, markup=None):
+    if markup is None:
+        markup = _step_markup(sess, [_CANCEL])
+    q = update.callback_query
+    send = q.edit_message_text if q else update.effective_message.reply_text
+    try:
+        message = await send(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    except Exception:
+        _expire_session(_session_key(update), sess['token'])
+        raise
+    sess['prompt_id'] = getattr(message, 'message_id', None)
+
+
+def _input_session(update):
+    sess = _active_session(update)
+    if not sess:
+        return None
+    prompt_id = sess.get('prompt_id')
+    if isinstance(prompt_id, int):
+        reply = getattr(update.message, 'reply_to_message', None)
+        if ((reply and reply.message_id != prompt_id)
+                or getattr(update.message, 'message_id', prompt_id + 1) <= prompt_id):
+            return None
+    return sess
+
+
+async def session_button(update, data, chat_id):
+    # Main menu entries start a new flow. In-flow selectors, including cancel
+    # and back, require the exact action and nonce issued for the active step.
+    if data in ('add:start', 'add:bulk') or not data.startswith((
+        'add:', 'addauth:', 'bulkport:', 'bulkauth:', 'editfield:', 'editdefault:', 'ntrun:'
+    )):
+        clear_add_session(update)
+        return data, None
+    sess = _active_session(update)
+    action, _, token = data.rpartition(':')
+    if (not sess or _session_key(update)[0] != chat_id or token != sess['token']
+            or action not in sess['actions']):
+        # Don't edit away a newer prompt, or one belonging to another admin.
+        await update.effective_message.reply_text('按钮已失效或不属于你的当前操作，请重新打开面板。')
+        return None, None
+    if action == 'add:back':
+        if sess.get('sid') and not _same_target(sess):
+            await _changed(update)
+            return None, None
+        clear_add_session(update)
+        return ('srv:' + sess['sid'] if sess.get('sid') else 'act:list'), None
+    return action, sess
+
+
+def _defaults_snapshot(inv=None):
+    defaults = inventory_defaults(inv if inv is not None else load_inventory())
+    return hashlib.sha256(json.dumps(defaults, sort_keys=True).encode()).digest()
+
+
+def _endpoint(s, inv=None):
+    cfg = resolve_ssh(s, inv if inv is not None else load_inventory())
+    # Include inherited parameters and the effective authentication choice,
+    # without retaining a second copy of any password in the session.
+    auth = [cfg.get(k) for k in ('auth', 'key', 'password')]
+    return (s.get('host'), cfg['host'], cfg['port'], cfg['user'],
+            hashlib.sha256(json.dumps(auth).encode()).digest())
+
+
+def _endpoint_text(endpoint):
+    _, host, port, user, _ = endpoint
+    return f'{user}@{host}:{port}'
+
+
+def _same_target(sess):
+    try:
+        s = find_server_by_id(sess['sid'])
+        if s and _endpoint(s) == sess['endpoint']:
+            return s
+    except (TypeError, ValueError):
+        pass  # A now-invalid inventory/endpoint cannot authorize delayed input.
+    return None
+
+
+async def _changed(update):
+    clear_add_session(update)
+    await update.effective_message.reply_text('服务器或 SSH 配置已变化，当前操作已取消，请重新选择。')
+
+
+def _probe_target(saved, endpoint):
+    return _same_target({'sid': server_id(saved), 'endpoint': endpoint})
+
+
+async def _commit_add(update, sess, items, endpoints, *, bulk):
+    reply = update.effective_message.reply_text
+    if not allowed(update) or not is_admin(update) or time.monotonic() >= sess['expires']:
+        _discard_upload(sess)
+        await reply('操作已过期或无权限，未提交。')
+        return
+    if sess['defaults'] != _defaults_snapshot():
+        _discard_upload(sess)
+        await reply('默认 SSH 配置已变化，请重新添加。')
+        return
+    try:
+        if bulk:
+            saved = await asyncio.to_thread(upsert_servers, items)
+        else:
+            server, _action = await asyncio.to_thread(upsert_server, items[0])
+            saved = [server]
+    except ValueError as exc:
+        _discard_upload(sess)
+        await reply('未新增任何服务器。请解决冲突或从服务器面板编辑已有记录。\n' + str(exc)[:1200],
+                    reply_markup=main_menu_markup())
+        return
+    except OSError:
+        # An I/O failure may have happened after the write. Never unlink a key
+        # that might already be referenced or invite an unconditional retry.
+        await reply('无法确认写入结果，请检查清单后再继续。')
+        return
+
+    sem = asyncio.Semaphore(3)
+
+    async def initialize(server, endpoint):
+        async with sem:
+            note = ''
+            if not bulk and sess['auth_kind'] in ('key', 'password', 'default'):
+                if not _probe_target(server, endpoint):
+                    return '目标已变化，未连接。'
+                ok, output = await test_server_login(server)
+                note = ('✅ 登录成功：' if ok else '⚠️ 登录测试失败：') + output[-500:] + '\n'
+            if not _probe_target(server, endpoint):
+                return note + '目标已变化，未探测 IPv6。'
+            _, reason = await detect_server_ipv6(server)
+            return note + reason
+
+    results = await asyncio.gather(*(initialize(s, ep) for s, ep in zip(saved, endpoints)))
+    lines = [f'✅ 已导入 {len(saved)} 台服务器。' if bulk else '✅ 服务器已添加。']
+    if bulk or sess['auth_kind'] is None:
+        lines.append('未单独测试登录；IPv6 探测使用 SSH。')
+    for server, endpoint, result in zip(saved[:8], endpoints, results):
+        lines.append(f'- {server.get("name")}  {_endpoint_text(endpoint)}\n  {result}')
+    await reply('\n'.join(lines)[:3600], reply_markup=main_menu_markup())
+
+
+async def _submit_add(update, context, sess, items, *, bulk):
+    if _active_session(update) is not sess or not is_admin(update):
+        return
+    inv = load_inventory()
+    endpoints = [_endpoint(item, inv) for item in items]
+    if (sess['defaults'] != _defaults_snapshot(inv)
+            or any(not item.get('name') or not ep[1] or not ep[3] or not 1 <= ep[2] <= 65535
+                   for item, ep in zip(items, endpoints))):
+        await _changed(update)
+        return
+    # Consume the prompt before handing the submitted write to PTB. Completion
+    # must never clear a newer add/edit/trace started during enrichment or SSH.
+    ADD_SESSIONS.pop(_session_key(update))
+    sess['timer'].cancel()
+    context.application.create_task(_commit_add(update, sess, items, endpoints, bulk=bulk))
+    send = update.callback_query.edit_message_text if update.callback_query else update.effective_message.reply_text
+    await send('已提交新增请求，后台校验并保存后将通过 SSH 探测 IPv6。可以继续其他操作。')
 
 
 async def finish_single_add(update: Update, context: ContextTypes.DEFAULT_TYPE, sess: dict):
-    item = build_server_item(
-        sess.get('name'), sess.get('host'), sess.get('user') or 'root', sess.get('port') or 22,
-        sess.get('auth_kind'), sess.get('password'), sess.get('key'),
-    )
-    saved, action = upsert_server(item)
-    ok_text = '未测试登录'
-    if sess.get('auth_kind') in ('key', 'password', 'default'):
-        ok, out = await test_server_login(saved)
-        ok_text = ('✅ 登录成功：' if ok else '⚠️ 已保存，但登录测试失败：') + safe(out[-800:])
-    _ipv6_ok, ipv6_reason = await detect_server_ipv6(saved)
-    ok_text += '\n' + safe(ipv6_reason)
-    clear_add_session(update.effective_chat.id)
-    verb = '更新' if action == 'updated' else '添加'
-    cfg = ssh_config(saved)
-    await update.effective_message.reply_text(
-        f'✅ 服务器已{verb}：<b>{safe(saved.get("name"))}</b>\n'
-        f'<code>{safe(cfg.get("user"))}@{safe(cfg.get("host"))}:{safe(cfg.get("port"))}</code>\n\n'
-        f'{ok_text}',
-        parse_mode=ParseMode.HTML,
-        reply_markup=main_menu_markup(),
-    )
+    if not sess or _active_session(update) is not sess or not is_admin(update):
+        return
+    kinds = {'single_auth': (None, 'default'), 'single_password': ('password',),
+             'single_key_text': ('key',), 'single_key_path': ('key',)}
+    kind = sess.get('auth_kind')
+    if (kind not in kinds.get(sess['step'], ()) or 'auth_kind' not in sess or 'defaults' not in sess
+            or not sess.get('name') or not sess.get('host')
+            or (kind == 'key' and not sess.get('key')) or (kind == 'password' and not sess.get('password'))):
+        await _changed(update)
+        return
+    item = await asyncio.to_thread(build_server_item, sess['name'], sess['host'], sess.get('user'),
+                                   sess.get('port'), kind, sess.get('password'), sess.get('key'))
+    await _submit_add(update, context, sess, [item], bulk=False)
 
 
 async def finish_bulk_add(update: Update, context: ContextTypes.DEFAULT_TYPE, sess: dict, text: str):
-    items, errors = parse_bulk_lines(
-        text,
-        same_port=sess.get('same_port'),
-        auth_mode=sess.get('auth_mode') or 'skip',
+    if not sess or _active_session(update) is not sess or sess['step'] != 'bulk_lines':
+        return
+    if ('defaults' not in sess or 'same_port' not in sess or sess.get('auth_mode') not in ('skip', 'key', 'password', 'per')
+            or (sess['auth_mode'] in ('key', 'password') and not sess.get('shared_auth'))):
+        await _changed(update)
+        return
+    items, errors = await asyncio.to_thread(
+        parse_bulk_lines, text, same_port=sess['same_port'], auth_mode=sess['auth_mode'],
         shared_auth=sess.get('shared_auth'),
     )
-    if not items:
-        await update.effective_message.reply_text('没有可导入的服务器。\n' + '\n'.join(errors[:8]))
+    if _active_session(update) is not sess:
         return
-    results = []
-    for item in items:
-        saved, action = upsert_server(item)
-        results.append((saved, action))
-    sem = asyncio.Semaphore(3)
-    async def initialize_ipv6(saved):
-        async with sem:
-            return await detect_server_ipv6(saved)
-    ipv6_results = await asyncio.gather(*(initialize_ipv6(saved) for saved, _action in results))
-    clear_add_session(update.effective_chat.id)
-    lines = [f'✅ 已导入 {len(results)} 台服务器。']
-    if errors:
-        lines.append(f'⚠️ 跳过 {len(errors)} 行：')
-        lines.extend(errors[:6])
-    lines.append('\n前几台：')
-    for (saved, action), (_ipv6_ok, ipv6_reason) in zip(results[:8], ipv6_results[:8]):
-        cfg = ssh_config(saved)
-        lines.append(f'- {saved.get("name")}  {cfg.get("user")}@{cfg.get("host")}:{cfg.get("port")}  {action}\n  {ipv6_reason}')
-    await update.effective_message.reply_text('\n'.join(safe(x) for x in lines), parse_mode=ParseMode.HTML, reply_markup=main_menu_markup())
+    if errors or not items:
+        await update.effective_message.reply_text(
+            '整批未导入，请修正后重新发送完整列表。\n' + ('\n'.join(errors[:8])[:1500] or '没有可导入的服务器。')
+        )
+        return
+    await _submit_add(update, context, sess, items, bulk=True)
 
 
 def job_id(kind, s):
-    return f"{kind}-{server_id(s)}-{int(time.time() * 1000)}"
+    return 'g2-' + uuid.uuid4().hex
 
 KIND_NAME = {
     'ipq': 'IP质量', 'nq': 'NodeQuality', 'tcpq': 'TCPQuality', 'gb5': 'GB5', 'stream': '流媒体检测',
@@ -1774,7 +2167,7 @@ KIND_NAME = {
     'ss': 'SS', 'anytls': 'AnyTLS', 'snell': 'Snell',
     'vless': 'VLESS（历史）',  # Passive archive label only, NEVER a runnable tool.
 }
-STATUS_ICON = {'running': '🟢', 'done': '✅', 'failed': '🔴', 'inconclusive': '🟡'}
+STATUS_ICON = {'running': '🟢', 'done': '✅', 'failed': '🔴', 'inconclusive': '🟡', 'cancelled': '⏹', 'unknown': '❔'}
 INTERRUPTED_MESSAGE = '任务因 GUKO 重启或进程中断，未完成'
 
 
@@ -1783,110 +2176,209 @@ def iso_now():
 
 
 def kind_result_dir(s, kind):
-    return RESULTS_DIR / str(server_id(s)) / str(kind)
+    sid, kind = str(server_id(s)), str(kind)
+    if any(x in ('', '.', '..') or '/' in x or '\\' in x or '\x00' in x for x in (sid, kind)):
+        raise ValueError('结果目录标识无效')
+    root = RESULTS_DIR / sid / kind
+    if root.parent.is_symlink() or root.is_symlink():
+        raise ValueError('拒绝使用符号链接结果目录')
+    return root
+
+
+def _usable_image(p):
+    try:
+        return (p.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'} and not p.is_symlink()
+                and p.is_file() and p.stat().st_size > 0)
+    except (OSError, ValueError):
+        return False
 
 
 def latest_result_files(s, kind):
+    # Only old top-level images. New job subdirectories aren't a commit record.
     root = kind_result_dir(s, kind)
-    if not root.exists():
+    if not root.is_dir():
         return []
-    files = [p for p in root.iterdir() if p.is_file() and p.stat().st_size > 0]
-    return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+    return sorted((p for p in root.iterdir() if _usable_image(p)), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def legacy_media_files(s, kind):
     host = str(s.get('host') or '').strip()
     files = []
-    if kind == 'bgp' and host:
+    if kind == 'bgp' and host and _legacy_owner(s, host):
         for base in ('guko-bgp', 'vpspilot-bgp'):
-            files.extend([p for p in (MEDIA_DIR / base).glob(f'*/latest-{host}.png') if p.is_file() and p.stat().st_size > 0])
+            files.extend(p for p in (MEDIA_DIR / base).glob('*/latest-*.png')
+                         if p.name == f'latest-{host}.png' and _usable_image(p))
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def all_result_files(s, kind):
-    files = latest_result_files(s, kind)
-    return files if files else legacy_media_files(s, kind)
+    return latest_result_files(s, kind) or legacy_media_files(s, kind)
 
 
 def clear_result_files(s, kind):
-    root = kind_result_dir(s, kind)
-    if not root.exists():
-        return
-    for old in root.iterdir():
-        if old.is_file():
-            try:
-                old.unlink()
-            except Exception:
-                pass
+    # Compatibility entry point. Deletion before history commit is never safe.
+    return None
 
 
-def persist_result_file(s, kind, src, suffix=None, clear=True):
+def persist_result_file(s, kind, src, suffix=None, clear=True, *, jid=None):
+    """Archive under this job; None means nothing was archived. Never deletes."""
     if not src:
         return None
     src = Path(src)
-    if not src.exists() or not src.is_file() or src.stat().st_size <= 0:
+    jid = jid or _TASK_JID.get()
+    try:
+        if not src.is_file() or src.stat().st_size <= 0:
+            return None
+        return job_storage.save_media(kind_result_dir(s, kind), src, suffix or src.suffix or '.bin', jid)
+    except (OSError, ValueError) as exc:
+        print('结果文件归档失败', type(exc).__name__, flush=True)
+        if jid in JOBS:
+            JOBS[jid]['artifact_error'] = JOBS[jid].get('artifact_error') or '结果文件归档失败'
         return None
-    root = kind_result_dir(s, kind)
-    root.mkdir(parents=True, exist_ok=True)
-    if clear:
-        clear_result_files(s, kind)
-    ext = suffix or src.suffix or '.bin'
-    dst = root / f'latest{ext}'
-    if src.resolve() != dst.resolve():
-        shutil.copy2(src, dst)
-    return str(dst)
 
 
 def latest_media_path(item):
-    paths = item.get('media_paths') or []
-    for x in paths:
-        p = Path(x)
-        if p.exists() and p.is_file() and p.stat().st_size > 0:
-            return p
-    return None
+    return next((Path(x) for x in item.get('media_paths') or [] if _usable_image(Path(x))), None)
+
+
+def _active_path():
+    return _job_state_dir() / 'active.json'
+
+
+def initialize_history():
+    global _READY_HISTORY
+    with _HISTORY_LOCK:
+        state = _job_state_dir()
+        if state.is_symlink() or _active_path().absolute() == HISTORY_JSON.absolute():
+            raise ValueError('请使用独立的普通任务状态目录')
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        job_storage.settle_journal(HISTORY_JSON, _history_journal())
+        for parent in (HISTORY_JSON.parent, state):
+            if not parent.stat().st_mode & 0o222:
+                raise PermissionError(f'{parent}: 不可写')
+            with tempfile.TemporaryFile(dir=parent):
+                pass
+        job_storage.read_records(HISTORY_JSON, initialize=True)
+        job_storage.read_records(_active_path(), active=True, initialize=True)
+        _READY_HISTORY = HISTORY_JSON
 
 
 def load_history():
     with _HISTORY_LOCK:
-        if not HISTORY_JSON.exists():
-            return []
-        try:
-            data = json.loads(HISTORY_JSON.read_text() or '[]')
-            return data if isinstance(data, list) else []
-        except Exception:
-            return []
+        job_storage.settle_journal(HISTORY_JSON, _history_journal())
+        return job_storage.read_records(HISTORY_JSON, required=_READY_HISTORY == HISTORY_JSON)
 
 
 def save_history(items):
     with _HISTORY_LOCK:
-        _atomic_write_json(HISTORY_JSON, items[-HISTORY_LIMIT:], 0o600)
+        load_history()  # Never repair a damaged or vanished live file by replacing it.
+        job_storage.validate_records(items)
+        _atomic_write_json(HISTORY_JSON, items, 0o600)
+        if load_history() != json.loads(json.dumps(items, allow_nan=False)):
+            raise OSError('历史写入校验失败')
+
+
+def load_active_jobs():
+    with _HISTORY_LOCK:
+        return job_storage.read_records(_active_path(), active=True, required=_READY_HISTORY == HISTORY_JSON)
+
+
+def _save_active(rows):
+    job_storage.validate_records(rows, active=True)
+    _atomic_write_json(_active_path(), rows)
+
+
+def _duration(job):
+    if job.get('duration_sec') is not None:
+        return
+    try:
+        st = datetime.fromisoformat(str(job.get('started_at') or job.get('created_at')))
+        en = datetime.fromisoformat(str(job['completed_at']))
+        job['duration_sec'] = max(0, int((en - st).total_seconds()))
+    except (ValueError, TypeError):
+        pass
 
 
 def reconcile_interrupted_history():
-    """Turn persisted running records into explicit failures after a restart."""
+    """Terminal history wins if the process died before active-index removal."""
     with _HISTORY_LOCK:
         items = load_history()
+        active = load_active_jobs()
+        recorded = {item.get('job_id') for item in items}
+        items.extend(dict(item, log_tail=INTERRUPTED_MESSAGE + '；远端状态待核，未自动重试。')
+                     for item in active if item['job_id'] not in recorded)
         changed = 0
         now = iso_now()
         for item in items:
             if item.get('status') != 'running':
                 continue
             item['status'] = 'failed'
-            item.setdefault('completed_at', now)
-            item.setdefault('delivery_error', INTERRUPTED_MESSAGE)
+            item['completed_at'] = item.get('completed_at') or now
+            item['delivery_error'] = item.get('delivery_error') or INTERRUPTED_MESSAGE
             if not (item.get('log_tail') or '').strip():
                 item['log_tail'] = INTERRUPTED_MESSAGE
-            if item.get('duration_sec') is None:
-                try:
-                    st = datetime.fromisoformat(str(item.get('started_at')))
-                    en = datetime.fromisoformat(str(item.get('completed_at')))
-                    item['duration_sec'] = max(0, int((en - st).total_seconds()))
-                except Exception:
-                    pass
+            _duration(item)
             changed += 1
         if changed:
             save_history(items)
+        if active:
+            _save_active([])
         return changed
+
+
+def register_inventory_backup(path):
+    """Called by the inventory writer only for a newly created exclusive backup."""
+    if RETENTION_DAYS['backup'] > 0:
+        try:
+            job_storage.enroll(_job_state_dir(), 'backup', [Path(path)])
+        except (OSError, ValueError):
+            print('新备份未登记保留策略，默认保留', flush=True)
+
+
+def check_storage():
+    global _LAST_STORAGE_CHECK, _STORAGE_MESSAGE
+    _LAST_STORAGE_CHECK = time.monotonic()
+    try:
+        size, count, backups, free = job_storage.storage_usage(RESULTS_DIR, SERVERS_JSON, HISTORY_JSON)
+        warn = STORAGE_WARN_MIB > 0 and (size >= STORAGE_WARN_MIB * 2**20 or free < 100 * 2**20)
+        _STORAGE_MESSAGE = ('⚠️ 容量预警 ' if warn else '') + (
+            f'历史、结果区（{count} 文件）及 {backups} 份备份共 {size/2**20:.1f} MiB；结果卷可用 {free/2**20:.1f} MiB')
+        print(_STORAGE_MESSAGE, flush=True)
+        if any(value > 0 for value in RETENTION_DAYS.values()):
+            with _INVENTORY_LOCK, _HISTORY_LOCK:
+                if not RUNNING and not load_active_jobs() and _READY_HISTORY == HISTORY_JSON:
+                    job_storage.cleanup(_job_state_dir(), RESULTS_DIR, SERVERS_JSON, load_history(), RETENTION_DAYS)
+    except Exception as exc:
+        _STORAGE_MESSAGE = '⚠️ 容量统计或清理中止，请检查存储。'
+        print(_STORAGE_MESSAGE, type(exc).__name__, flush=True)
+
+
+def _retained_rows(rows):
+    # Never prune pre-upgrade records. For non-stream keep the latest attempt
+    # plus the last good result/image if the new attempt has no replacement.
+    active = {x['job_id'] for x in load_active_jobs()}
+    kept, latest, good, images = [], set(), set(), set()
+    count = 0
+    for row in reversed(rows):
+        jid = row.get('job_id')
+        if not row.get('job_store_v2') or not re.fullmatch(r'g2-[a-f0-9]{32}', jid or ''):
+            kept.append(row)
+            continue
+        key = (str(row.get('server_id')), row.get('kind'))
+        complete = row.get('status') in ('done', 'inconclusive') and not row.get('artifact_error')
+        image = (complete and row.get('media_paths') and not row.get('render_error') and not row.get('extraction_error')
+                 and all(_usable_image(Path(p)) for p in row['media_paths']))
+        fallback = key in latest and ((complete and key not in good) or (image and key not in images))
+        newest = key not in latest and (count < HISTORY_LIMIT or not key[0].startswith('ip-query:'))
+        if jid in active or fallback or newest or (key[1] == 'stream' and count < HISTORY_LIMIT):
+            kept.append(row)
+            latest.add(key)
+            count += 1
+            if complete:
+                good.add(key)
+            if image:
+                images.add(key)
+    return kept[::-1]
 
 
 def history_append(jid, job):
@@ -1911,10 +2403,11 @@ def history_append(jid, job):
         'completed_at': job.get('completed_at'),
         'duration_sec': job.get('duration_sec'),
         'urls': urls,
-        'media_paths': job.get('media_paths') or ([] if not job.get('media_path') else [job.get('media_path')]),
-        'log_tail': trim_log(strip_ansi(job.get('log') or ''), 3500),
+        'media_paths': [str(p) for p in (job.get('media_paths') or [job.get('media_path')]) if p],
+        'log_tail': trim_log(strip_ansi(job.get('log') or job.get('log_tail') or ''), 3500),
     }
-    for field in ('raw_path', 'artifact_error', 'render_error', 'extraction_error', 'exit_code'):
+    for field in ('raw_path', 'artifact_error', 'render_error', 'extraction_error', 'exit_code', 'cleanup_error', 'execution_status',
+                  'verification_status', 'archive_status', 'delivery_status', 'notice_error', 'job_store_v2'):
         if field in job:
             item[field] = job[field]
     if job.get('kind') == 'stream':
@@ -1926,28 +2419,27 @@ def history_append(jid, job):
     if job.get('kind') in kat_proxy.KINDS:
         item['proxy_report_path'] = job.get('proxy_report_path')
         item['proxy_snapshot'] = job.get('proxy_snapshot')
+    # One odd diagnostic value must not cost the whole terminal record.
+    for field, value in item.items():
+        if value is not None and field.endswith(('_error', '_path')):
+            item[field] = str(value)
+        if isinstance(item[field], str):
+            item[field] = item[field].encode('utf-8', 'replace').decode()
     with _HISTORY_LOCK:
-        hist = [
-            x for x in load_history()
-            if not (
-                x.get('job_id') == jid
-                or (item.get('kind') != 'stream' and str(x.get('server_id') or '') == str(item.get('server_id') or '') and x.get('kind') == item.get('kind'))
-            )
-        ]
-        hist.append(item)
-        save_history(hist)
+        hist = load_history()
+        if any(x.get('job_id') == jid for x in hist):
+            raise ValueError('任务 ID 已归档，拒绝覆盖')
+        save_history(_retained_rows(hist + [item]))
 
 
 def create_job(s, kind, status='running', **extra):
     jid = job_id(kind, s)
+    if jid in JOBS:
+        raise ValueError('重复任务 ID')
     now = iso_now()
     JOBS[jid] = {
-        'status': status,
-        'server': s.get('name'),
-        'server_id': str(server_id(s)),
-        'kind': kind,
-        'created_at': now,
-        **extra,
+        **extra, 'status': status, 'server': s.get('name'), 'server_id': str(server_id(s)),
+        'kind': kind, 'created_at': now, 'job_store_v2': True,
     }
     if status == 'running':
         JOBS[jid]['started_at'] = now
@@ -1956,220 +2448,401 @@ def create_job(s, kind, status='running', **extra):
 
 def start_job(s, kind, **extra):
     key = (server_id(s), kind)
-    if key in RUNNING:
-        return None, key
-    RUNNING.add(key)
-    jid = create_job(s, kind, status='running', **extra)
-    return jid, key
+    with _HISTORY_LOCK:
+        if key in RUNNING:
+            _START_NOTICE.set((None, '这个任务已经在运行中'))
+            return None, key
+        if len(RUNNING) >= MAX_RUNNING_JOBS:
+            _START_NOTICE.set((None, '后台任务已满，请稍后再试'))
+            return None, key
+        jid = None
+        RUNNING.add(key)
+        try:
+            if _READY_HISTORY != HISTORY_JSON:
+                initialize_history()
+            history = load_history()
+            active = load_active_jobs()
+            jid = create_job(s, kind, status='running', **extra)
+            if any(x.get('job_id') == jid for x in history):
+                raise ValueError('任务 ID 已存在')
+            job = JOBS[jid]
+            job['_key'] = key
+            if RETENTION_DAYS['result'] > 0:
+                root = kind_result_dir(s, 'stream-unified' if kind == 'stream' else kind)
+                private = root / job_storage.job_token(jid)
+                direct = root / (jid + '.txt')
+                # An existing namespace is never eligible, even on an ID collision.
+                for path in (private, direct):
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError('任务存档目录已存在')
+            # Runner arguments can include credentials and confirmation tickets.
+            # Persist only the minimal recovery record, never the invocation.
+            active.append({'job_id': jid, **{k: job[k] for k in (
+                'server_id', 'server', 'kind', 'status', 'started_at', 'created_at', 'job_store_v2')}})
+            _save_active(active)
+        except BaseException:
+            RUNNING.discard(key)
+            if jid:
+                JOBS.pop(jid, None)
+            raise
+        return jid, key
+
+
+def _summarize_job(jid, job):
+    # Completed jobs must not keep raw runner payloads, snapshots or the task
+    # object graph alive. Direct runner callers also get a bounded tail.
+    summary = {k: job[k] for k in (
+        'server', 'server_id', 'kind', 'status', 'created_at', 'started_at', 'completed_at',
+        'duration_sec', 'exit_code', 'media_paths', 'media_path', 'raw_path', 'json_path',
+        'report_url', 'artifact_error', 'delivery_error', 'render_error', 'notice_error',
+        'proxy_report_path', 'extraction_error', 'cleanup_error', 'history_error',
+        'selected', 'target', 'ip_mode', 'region',
+    ) if k in job}
+    if not job.get('_key'):
+        if 'tool_source' in job:
+            summary['tool_source'] = job['tool_source']
+        if isinstance(job.get('log'), str):
+            summary['log'] = job['log'][-16384:]
+        if isinstance(job.get('selection'), dict) and len(str(job['selection'])) <= 8192:
+            summary['selection'] = job['selection']
+    for key, value in summary.items():
+        if isinstance(value, str) and key != 'log':
+            summary[key] = value[:1024]
+    if 'media_paths' in summary:
+        summary['media_paths'] = (summary['media_paths'] or [])[:16]
+    JOBS[jid] = dict(summary, _finished=True)
+    completed = [i for i, j in JOBS.items() if j.get('_finished')]
+    for old in completed[:-JOB_SUMMARY_LIMIT]:
+        JOBS.pop(old, None)
 
 
 def finish_job(jid, key=None):
-    job = JOBS.get(jid) or {}
-    now = iso_now()
-    if not job.get('status'):
-        job['status'] = 'done'
-    elif job.get('status') == 'running':
-        job['status'] = 'failed'
-        job.setdefault('delivery_error', INTERRUPTED_MESSAGE)
-        if not (job.get('log') or '').strip():
-            job['log'] = INTERRUPTED_MESSAGE
-    job['completed_at'] = now
-    try:
-        st = datetime.fromisoformat(str(job.get('started_at') or job.get('created_at')))
-        en = datetime.fromisoformat(now)
-        job['duration_sec'] = max(0, int((en - st).total_seconds()))
-    except Exception:
-        pass
-    JOBS[jid] = job
-    history_append(jid, job)
-    if key:
-        RUNNING.discard(key)
+    with _HISTORY_LOCK:
+        job = JOBS.get(jid)
+        if job is None or job.get('_finished'):
+            return
+        key = job.get('_key') or key
+        try:
+            if job.get('status') in (None, '', 'running'):
+                try:
+                    task = asyncio.current_task()
+                except RuntimeError:
+                    task = None
+                cancelled = task and getattr(task, 'cancelling', lambda: False)()
+                job['status'] = 'cancelled' if cancelled else 'failed'
+                job['delivery_error'] = job.get('delivery_error') or INTERRUPTED_MESSAGE
+                if not (job.get('log') or '').strip():
+                    job['log'] = INTERRUPTED_MESSAGE
+            job['completed_at'] = iso_now()
+            _duration(job)
+            history_append(jid, job)
+            if job.get('_key'):
+                records = load_active_jobs()
+                _save_active([x for x in records if x['job_id'] != jid])
+        except Exception as exc:
+            # Preserve the execution status and the durable recovery evidence.
+            job['history_error'] = '历史未确认写入或活动登记未清除，请检查存储'
+            job['artifact_error'] = job.get('artifact_error') or job['history_error']
+            print(job['history_error'], type(exc).__name__, flush=True)
+        else:
+            if RETENTION_DAYS['result'] > 0 and job.get('_key'):
+                try:
+                    kind = 'stream-unified' if job['kind'] == 'stream' else job['kind']
+                    root = kind_result_dir({'id': job['server_id']}, kind)
+                    job_storage.enroll(_job_state_dir(), 'result', job_storage.job_files(root, jid), jid=jid)
+                except (OSError, ValueError):
+                    print('新结果未登记保留策略，默认保留', flush=True)
+        finally:
+            if key is not None:
+                RUNNING.discard(key)
+            _summarize_job(jid, job)
+
+
+def _record_notice_error(jid):
+    message = '任务开始提示发送失败'
+    print(message, flush=True)
+    with _HISTORY_LOCK:
+        job = JOBS.get(jid)
+        if job is not None:
+            job['notice_error'] = message
+            job['delivery_error'] = job.get('delivery_error') or message
+            if not job.get('_finished'):
+                return
+        # A fast runner may already have committed while the notice awaited I/O.
+        try:
+            items = load_history()
+            for item in items:
+                if item.get('job_id') == jid:
+                    item['notice_error'] = message
+                    item['delivery_error'] = item.get('delivery_error') or message
+                    save_history(items)
+                    break
+        except Exception as exc:
+            print('未能记录提示交付状态', type(exc).__name__, flush=True)
+
+
+def _job_completed(jid, key, task):
+    _BACKGROUND_JOBS.pop(jid, None)
+    cancelled = task.cancelled()
+    if not cancelled:
+        exc = task.exception()
+        if exc:
+            print('后台任务异常退出', type(exc).__name__, flush=True)
+    job = JOBS.get(jid)
+    if job is not None and not job.get('_finished'):
+        # Also handles cancellation before the coroutine's first instruction.
+        if cancelled and job.get('status') == 'running':
+            job['status'] = 'cancelled'
+        finish_job(jid, key)
+    if not RUNNING and _LAST_STORAGE_CHECK is not None and time.monotonic() - _LAST_STORAGE_CHECK >= 3600:
+        asyncio.get_running_loop().run_in_executor(None, check_storage)
 
 
 def launch_job(s, kind, runner, bot, chat_id, server, *runner_tail, **extra):
-    jid, _key = start_job(s, kind, **extra)
+    try:
+        jid, key = start_job(s, kind, **extra)
+    except Exception as exc:
+        print('任务登记失败，未启动', type(exc).__name__, flush=True)
+        _START_NOTICE.set((None, '任务登记失败，请检查历史存储；未启动'))
+        return None
     if not jid:
         return None
-    asyncio.create_task(runner(bot, chat_id, server, jid, *runner_tail))
+    token = _TASK_JID.set(jid)
+    coro = None
+    try:
+        coro = runner(bot, chat_id, server, jid, *runner_tail)
+        task = asyncio.create_task(coro)
+        _BACKGROUND_JOBS[jid] = task
+        task.add_done_callback(lambda done: _job_completed(jid, key, done))
+    except BaseException as exc:
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        JOBS[jid].update(status='failed', log='后台调度失败，任务未启动')
+        finish_job(jid, key)
+        if not isinstance(exc, Exception):
+            raise
+        _START_NOTICE.set((None, '任务调度失败，未启动'))
+        return None
+    finally:
+        _TASK_JID.reset(token)
+    _START_NOTICE.set((jid, None))
     return jid
+
+
+def _legacy_owner(s, value):
+    """No alias, substring or JID matching. Missing identity is not a wildcard."""
+    if not value or value not in (s.get('name'), s.get('host')) or not SERVERS_JSON.is_file():
+        return False
+    matches = [row for row in load_inventory().get('servers', [])
+               if value in (row.get('name'), row.get('host'), str(server_id(row)))]
+    return len(matches) == 1 and str(server_id(matches[0])) == str(server_id(s))
 
 
 def server_history(s, limit=20):
     sid = str(server_id(s))
-    name = str(s.get('name') or '')
-    host = str(s.get('host') or '')
+    if not sid:
+        return []
+    rows = load_history()
+    owners = {}
     out = []
-    seen = set()
-    for item in load_history():
-        if str(item.get('server_id') or '') == sid or str(item.get('server') or '') in (name, host, sid):
-            kind = item.get('kind')
-            if kind:
-                seen.add(kind)
-            out.append(item)
-    scan_kinds = []
-    root = RESULTS_DIR / sid
-    if root.exists():
-        scan_kinds.extend([p.name for p in root.iterdir() if p.is_dir()])
-    scan_kinds.extend(['bgp'])
-    for kind in sorted(set(scan_kinds)):
-        if kind in seen:
-            continue
+    for item in rows:
+        owner = item.get('server_id')
+        if owner not in (None, ''):
+            if str(owner) != sid:
+                continue
+        else:
+            name = item.get('server')
+            if not isinstance(name, str) or not name:
+                continue
+            if name not in owners:
+                # Refuse ambiguous legacy rows even if a namesake was deleted.
+                owners[name] = _legacy_owner(s, name) and not any(
+                    x.get('server') == name and x.get('server_id') not in (None, '') and str(x['server_id']) != sid
+                    for x in rows)
+            if not owners[name]:
+                continue
+        out.append(item)
+    seen = {x.get('kind') for x in out}
+    root = kind_result_dir(s, 'bgp').parent
+    scan = {'bgp'}
+    if root.is_dir():
+        scan.update(p.name for p in root.iterdir() if p.name in KIND_NAME and p.is_dir() and not p.is_symlink())
+    for kind in sorted(scan - seen):
         files = all_result_files(s, kind)
-        if not files:
+        if files:
+            out.append({
+                'job_id': f'file-{sid}-{kind}', 'server': s.get('name'), 'server_id': sid,
+                'kind': kind, 'status': 'unknown',
+                'completed_at': datetime.fromtimestamp(files[0].stat().st_mtime).astimezone().isoformat(timespec='seconds'),
+                'media_paths': [str(p) for p in files], 'log_tail': '仅发现旧图片，状态未知，无任务完成凭据。',
+            })
+    return out[-limit:] if limit else out
+
+
+def history_item_for(s, kind, jid=None):
+    items = [x for x in reversed(server_history(s, None)) if x.get('kind') == kind]
+    if jid is None:
+        return items[0] if items else None
+    matches = [x for x in items if x.get('job_id') == jid]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _history_token(item):
+    # A page offset is not an identity. A compact, server-scoped digest fits
+    # Telegram's 64-byte callback limit even for long pre-upgrade job IDs.
+    identity = [item.get('server_id'), item.get('kind'), item.get('job_id') or item]
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def _history_by_token(s, token):
+    matches = [item for item in server_history(s, None) if _history_token(item) == token]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _short(value, length=80):
+    value = str(value if value is not None else '-')
+    return value if len(value) <= length else value[:length - 1] + '…'
+
+
+def _html_lines(lines):
+    # Truncate only at complete HTML boundaries. Budget UTF-16 conservatively,
+    # counting markup/entities too; never split an escape or closing tag.
+    output, left, skipped = [], 3900, False
+    for line in lines:
+        size = len(line.encode('utf-16-le')) // 2 + 1
+        if size > left:
+            skipped = True
             continue
-        newest = files[0]
-        out.append({
-            'job_id': f'file-{sid}-{kind}',
-            'server': s.get('name'),
-            'server_id': sid,
-            'kind': kind,
-            'status': 'done',
-            'completed_at': datetime.fromtimestamp(newest.stat().st_mtime).astimezone().isoformat(timespec='seconds'),
-            'media_paths': [str(p) for p in files],
-            'log_tail': str(newest),
-        })
-    return out[-limit:]
+        output.append(line)
+        left -= size
+    if skipped:
+        output.append('… 摘要已省略部分内容。')
+    return '\n'.join(output)
 
 
-def history_item_for(s, kind):
-    for item in reversed(server_history(s, 50)):
-        if item.get('kind') == kind:
-            return item
-    return None
-
-
-def history_markup(s):
-    sid = server_id(s)
-    items = list(reversed(server_history(s, 50)))
-    buttons = []
-    seen = set()
-    for item in items:
+def _latest_by_kind(items):
+    latest = {}
+    for item in reversed(items):
         kind = item.get('kind')
-        if not kind or kind in seen:
-            continue
-        seen.add(kind)
+        if kind and re.fullmatch(r'[a-zA-Z0-9_-]{1,12}', kind):
+            latest.setdefault(kind, item)
+    return latest
+
+
+def history_markup(s, items=None):
+    sid = server_id(s)
+    latest = _latest_by_kind(server_history(s, None) if items is None else items)
+    buttons = []
+    for kind, item in latest.items():
         icon = STATUS_ICON.get(item.get('status'), '•')
-        label = f'{icon} {KIND_NAME.get(kind, kind)}'
-        buttons.append(InlineKeyboardButton(label, callback_data=f'histd:{sid}:{kind}'))
+        buttons.append(InlineKeyboardButton(f'{icon} {KIND_NAME.get(kind, kind)}', callback_data=f'histp:{sid}:{kind}:0'))
     rows = button_rows(buttons, 2)
     rows.append([InlineKeyboardButton('🔄 刷新历史', callback_data=f'hist:{sid}')])
     rows.append([InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')])
     return InlineKeyboardMarkup(rows)
 
 
-def history_detail_text(s, kind):
-    item = history_item_for(s, kind)
+def _history_page(s, kind, page):
+    sid = server_id(s)
+    entries = [x for x in reversed(server_history(s, None)) if x.get('kind') == kind]
+    pages = max(1, (len(entries) + 7) // 8)
+    page = min(max(0, page), pages - 1)
+    lines = [f'📜 {safe(_short(s.get("name")))} · {safe(KIND_NAME.get(kind, kind))} · {page+1}/{pages}',
+             '选择任务查看详情并重发已归档的报告，不会重新执行。']
+    rows = []
+    for i, item in enumerate(entries[page*8:page*8+8], start=page*8+1):
+        icon = STATUS_ICON.get(item.get('status'), '•')
+        when = _short(item.get('completed_at') or item.get('started_at'), 25)
+        job = _short(item.get('job_id') or '旧记录', 72)
+        lines.append(f'{i}. {icon} {safe(when)} · {safe(_short(item.get("status"), 24))}\n<code>{safe(job)}</code>')
+        rows.append([InlineKeyboardButton(f'{i}. {icon} {when} · {job[-8:]}', callback_data=f'histj:{sid}:{_history_token(item)}')])
+    navigation = [InlineKeyboardButton(label, callback_data=f'histp:{sid}:{kind}:{n}')
+                  for label, n in [('上一页', page-1), ('下一页', page+1)] if 0 <= n < pages]
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton('↩️ 返回历史记录', callback_data=f'hist:{sid}')])
+    return _html_lines(lines), InlineKeyboardMarkup(rows)
+
+
+def history_detail_text(s, kind, jid=None, *, item=None):
+    if item is None:
+        item = history_item_for(s, kind, jid)
+    name = safe(_short(s.get('name')))
+    title = safe(_short(KIND_NAME.get(kind, kind)))
     if not item:
-        return f'📜 <b>{safe(s.get("name"))}</b> 暂无 {safe(KIND_NAME.get(kind, kind))} 历史。'
+        return f'📜 <b>{name}</b> 暂无 {title} 历史。'
     icon = STATUS_ICON.get(item.get('status'), '•')
-    lines = [
-        f'{icon} <b>{safe(s.get("name"))} · {safe(KIND_NAME.get(kind, kind))}</b>',
-        f'状态：<b>{safe(item.get("status") or "-")}</b>',
-    ]
-    when = item.get('completed_at') or item.get('started_at')
-    if when:
-        lines.append(f'时间：<code>{safe(when)}</code>')
-    if item.get('duration_sec') is not None:
-        lines.append(f'耗时：<code>{safe(item.get("duration_sec"))}s</code>')
-    params = []
-    for label, key in [('目标', 'target'), ('选择', 'selected'), ('IP模式', 'ip_mode'), ('地区', 'region')]:
+    lines = [f'{icon} <b>{name} · {title}</b>', f'状态：<b>{safe(_short(item.get("status")))}</b>']
+    for label, key in [('任务', 'job_id'), ('时间', 'completed_at'), ('耗时（秒）', 'duration_sec'),
+                       ('目标', 'target'), ('选择', 'selected'), ('IP模式', 'ip_mode'), ('地区', 'region')]:
+        if item.get(key) is not None:
+            lines.append(f'{label}：<code>{safe(_short(item[key], 110))}</code>')
+    for label, key in [('归档异常', 'artifact_error'), ('渲染异常', 'render_error'), ('交付异常', 'delivery_error'),
+                       ('清理异常', 'cleanup_error')]:
         if item.get(key):
-            params.append(f'{label}：{item.get(key)}')
-    if params:
-        lines.append('参数：' + safe('；'.join(params)))
+            lines.append(label + '：' + safe(_short(item[key], 120)))
     proof = tool_source_html(item)
     if proof:
         lines.append(proof)
-    urls = item.get('urls') or []
-    if urls:
-        lines.append('\n链接：\n' + '\n'.join(safe(u) for u in urls[:8]))
-    media = latest_media_path(item)
-    if media:
-        lines.append('\n图片：点击后会重新发送最近一次结果图。')
-    log_tail = (item.get('log_tail') or '').strip()
-    if log_tail and not media:
-        lines.append('\n详情：\n<pre>' + safe(log_tail[-3200:]) + '</pre>')
-    else:
-        lines.append('\n详情：暂无可展示内容。')
+    if kind != 'tcpq':
+        lines.extend(safe(url) for url in (item.get('urls') or [])[:8])
+    if kind == 'nq' and item.get('status') == 'done':
+        lines.append(script_command_html('nq', selected=item.get('selected'), ip_mode=item.get('ip_mode'), source=item.get('tool_source')))
+    if latest_media_path(item):
+        lines.append('图片：已有存档。' if item.get('status') != 'unknown' else '仅发现旧图片，状态未知，无任务完成凭据。')
+    elif item.get('log_tail') and kind != 'tcpq':
+        lines.append('<pre>' + safe(_short(item['log_tail'], 600)) + '</pre>')
     if kind == 'stream' and isinstance(item.get('supplement'), dict):
         sub = item['supplement']
-        lines.append('\n补充检测：<b>' + safe(sub.get('status') or '-') + '</b> · 17项 · 系统选择地址族')
+        lines.append('补充检测：<b>' + safe(_short(sub.get('status'))) + '</b>')
         if sub.get('unknown_count'):
             lines.append('未知项目：' + safe(sub['unknown_count']))
         if sub.get('error'):
-            lines.append('补充错误：' + safe(trim_log(sub['error'], 500)))
+            lines.append('补充错误：' + safe(_short(sub['error'], 300)))
         if sub.get('raw_path') or sub.get('json_path'):
             lines.append('补充原始报告/JSON已独立归档。')
-    return '\n'.join(lines)
+    text = _html_lines(lines)
+    return sanitize_geekbench5_output(text) if kind == 'gb5' else text
 
 
-def history_text(s):
-    items = server_history(s, 20)
-    if not items:
-        return f'📜 <b>{safe(s.get("name"))}</b> 暂无测试历史。'
-    lines = [f'📜 <b>{safe(s.get("name"))}</b> 最近一次测试结果', '点下面的功能按钮可以查看具体内容。']
-    for item in reversed(items):
+def history_text(s, items=None):
+    latest = _latest_by_kind(server_history(s, None) if items is None else items)
+    name = safe(_short(s.get('name')))
+    if not latest:
+        return f'📜 <b>{name}</b> 暂无测试历史。'
+    lines = [f'📜 <b>{name}</b> 各类最新记录', '点击分类查看具体任务。']
+    for kind, item in latest.items():
         icon = STATUS_ICON.get(item.get('status'), '•')
-        kind = KIND_NAME.get(item.get('kind'), item.get('kind') or '-')
-        extra = []
-        for k in ('target', 'selected', 'ip_mode', 'region'):
-            if item.get(k):
-                extra.append(str(item.get(k)))
-        dur = f" · {item.get('duration_sec')}s" if item.get('duration_sec') is not None else ''
         when = item.get('completed_at') or item.get('started_at') or '-'
-        suffix = f" — {'；'.join(extra)}" if extra else ''
-        lines.append(f'{icon} {safe(kind)} · {safe(item.get("status"))}{safe(dur)}\n   <code>{safe(when)}</code>{safe(suffix)}')
-        urls = item.get('urls') or []
-        if urls:
-            lines.append('   ' + safe(urls[0]))
-    return '\n'.join(lines)
+        lines.append(f'{icon} {safe(KIND_NAME.get(kind, kind))} · {safe(_short(item.get("status"), 24))} · {safe(_short(when, 32))}')
+    return _html_lines(lines)
 
 
 def server_jobs(s):
     sid = str(server_id(s))
-    name = str(s.get('name') or '')
-    host = str(s.get('host') or '')
-    found = []
-    for jid, j in JOBS.items():
-        if (j.get('status') or '') != 'running':
-            continue
-        j_server = str(j.get('server') or '')
-        if f'-{sid}-' in str(jid) or j_server in (name, host, sid):
-            found.append((jid, j))
-    found.sort(key=lambda kv: kv[1].get('created_at') or kv[1].get('started_at') or kv[0])
-    return found
+    return [(jid, j) for jid, j in JOBS.items() if sid and j.get('server_id') not in (None, '')
+            and str(j['server_id']) == sid and not j.get('_finished') and (j.get('_key') or j.get('status') == 'running')]
 
 
 def compact_job_line(s, jid, j):
     status = j.get('status') or '-'
     icon = STATUS_ICON.get(status, '•')
     kind = KIND_NAME.get(j.get('kind'), j.get('kind') or '-')
-    parts = [kind]
-    if j.get('selected'):
-        parts.append(str(j.get('selected')))
-    elif j.get('target'):
-        parts.append(str(j.get('target')))
-    elif j.get('region'):
-        parts.append(str(j.get('region')))
-    label = '·'.join(parts)
-    tail = status
-    extras = []
-    if j.get('ip_mode'):
-        extras.append(str(j.get('ip_mode')))
-    if extras:
-        tail += f"（{'；'.join(extras)}）"
-    return f'{icon} {safe(label)} - {safe(tail)}'
+    label = '·'.join(str(x) for x in (kind, j.get('selected') or j.get('target') or j.get('region'), j.get('ip_mode')) if x)
+    return f'{icon} {safe(_short(label, 100))} - {safe(_short(status, 24))}'
 
 
 def job_status_text(s):
     jobs = server_jobs(s)
+    name = safe(_short(s.get('name')))
     if not jobs:
-        return f'📋 <b>{safe(s.get("name"))}</b> 当前没有任务。'
-    lines = [f'📋 <b>{safe(s.get("name"))}</b> 当前任务']
-    for jid, j in jobs[-10:]:
-        lines.append(compact_job_line(s, jid, j))
-    return '\n'.join(lines)
-
+        return f'📋 <b>{name}</b> 当前没有任务。'
+    lines = [f'📋 <b>{name}</b> 当前任务（{len(jobs)}）']
+    lines.extend(compact_job_line(s, jid, j) for jid, j in jobs[-10:])
+    return _html_lines(lines)
 
 
 def extract_urls(text):
@@ -2245,11 +2918,12 @@ def validated_tcpquality_url(value):
 
 
 def tcpquality_url(text):
-    clean = strip_ansi(text or '')
-    match = re.search(r'https?://tcpquality\.ibsgss\.uk/r/([A-Za-z0-9_-]{10})', clean, re.I)
-    if not match:
-        return None
-    return f'https://tcpquality.ibsgss.uk/r/{match.group(1)}'
+    # SGR reset may separate the real token from curl progress digits.
+    for candidate in extract_urls(ANSI_RE.sub(' ', text or '')):
+        report = validated_tcpquality_url(re.sub('^http:', 'https:', candidate))
+        if report:
+            return report
+    return None
 
 
 def nodequality_url(text):
@@ -2353,110 +3027,32 @@ async def run_pty_command(args, timeout=900, send_enter_after=2):
 
 
 async def send_long_text(bot, chat_id, text, *, parse_mode=None):
-    text = text or '无输出'
-    max_len = 3600 if parse_mode == ParseMode.HTML else 3900
-    chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)] or ['无输出']
-    for chunk in chunks[:3]:
-        await bot.send_message(chat_id, chunk, parse_mode=parse_mode)
-
+    # Do not split markup, and never discard the end of a report.
+    if len(text.encode('utf-16-le')) <= 7800:
+        await bot.send_message(chat_id, text or '无输出', parse_mode=parse_mode)
+        return
+    if parse_mode == ParseMode.HTML:
+        text = html.unescape(re.sub(r'</?(?:pre|b|i|code|u|s)>', '', text))
+    await bot.send_document(chat_id, document=io.BytesIO(text.encode()), filename='GUKO-report.txt')
 
 
 async def run_until_report(args, timeout=900, env=None, *, wait_for_exit=False):
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env
-    )
-    out = bytearray()
-    start = time.monotonic()
-    report = None
-    try:
-        while True:
-            if time.monotonic() - start > timeout:
-                proc.kill()
-                await proc.wait()
-                return 124, out.decode(errors='replace') + '\n命令超时', report
-            try:
-                chunk = await asyncio.wait_for(proc.stdout.read(1024), timeout=1)
-            except asyncio.TimeoutError:
-                if proc.returncode is not None:
-                    break
-                continue
-            if chunk:
-                out.extend(chunk)
-                text = out.decode(errors='replace')
-                report = first_report_url(text, 'ip') or report
-                if report and not wait_for_exit:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=3)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-                        await proc.wait()
-                    return 0, text, report
-            elif proc.returncode is not None:
-                break
-        text = out.decode(errors='replace')
-        return proc.returncode, text, first_report_url(text, 'ip')
-    finally:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-        await proc.wait()
+    # Both families now await real EOF. A read boundary is not a URL boundary.
+    code, text = await run_subprocess(args, timeout=timeout, env=env)
+    urls = re.findall(r'https://Report\.Check\.Place/ip/[A-Za-z0-9_-]+\.svg(?=$|[\s\x1b])', strip_ansi(text))
+    return code, text, urls[0] if urls else None
 
 
 async def run_subprocess(args, timeout, *, send_enter_after=None, env=None, stdout_only_codes=()):
-    proc = await asyncio.create_subprocess_exec(
-        *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE if stdout_only_codes else asyncio.subprocess.STDOUT, env=env
-    )
-    async def nudge_enter():
-        if send_enter_after is None:
-            return
-        await asyncio.sleep(send_enter_after)
-        if proc.returncode is None and proc.stdin:
-            try:
-                proc.stdin.write(b'\n')
-                await proc.stdin.drain()
-            except Exception:
-                pass
-    nudger = asyncio.create_task(nudge_enter())
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        try:
-            out, err = await proc.communicate()
-        except Exception:
-            out, err = b'', b''
-        return 124, ((err or b'') + (out or b'')).decode(errors='replace') + '\n命令超时'
-    finally:
-        nudger.cancel()
-    if proc.returncode not in stdout_only_codes:
-        # Separated stderr is mostly local SSH notices emitted before any
-        # remote output; never let it trail the result.
-        out = (err or b'') + out
-    return proc.returncode, out.decode(errors='replace')
+    from guko_transport import collect
+    return await collect(args, timeout=timeout, env=env, send_enter_after=send_enter_after,
+                         stdout_only_codes=stdout_only_codes)
 
 
 async def resolve_target_to_ipv4(target):
-    ip = extract_ipv4(target)
-    if ip:
-        return ip, None
-    host = normalize_domain(target)
-    if not host:
-        raise RuntimeError('没有识别到 IPv4 或域名')
-    def lookup():
-        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
-        seen = []
-        for info in infos:
-            addr = info[4][0]
-            if addr not in seen:
-                seen.append(addr)
-        if not seen:
-            raise RuntimeError('域名没有解析到 IPv4')
-        return seen[0]
-    return await asyncio.to_thread(lookup), host
+    """Return (ipv4, domain or None). Resolve a domain once; never pick out substrings."""
+    ip, host = await asyncio.to_thread(guko_chart_target.resolve_chart_target, target)
+    return str(ip), host
 
 
 def parse_bgp_png(stdout, target, outdir):
@@ -2466,58 +3062,51 @@ def parse_bgp_png(stdout, target, outdir):
     return Path(outdir) / f'latest-{safe_target(target)}.png'
 
 
-def is_bgp_temporary_no_path(output):
-    text = str(output or '')
-    return (
-        'PLACEHOLDER' in text
-        or 'NONE' in text
-        or 'temporarily returned no path image' in text
-        or 'prefix not visible in DFZ' in text
-        or 'no usable BGP path image found' in text
-        or 'no path data' in text
-    )
-
-
 def bgp_retry_message():
     return 'BGP 图暂时没取到，应该是 bgp.tools 偶发抽风，请再试一次。'
 
 
+def bgp_failure_message(code, output):
+    """Classify by the tool's own status line, not by words inside error text."""
+    found = re.search(r'^(PLACEHOLDER|NONE|TIMEOUT|UNAVAILABLE)\s*$', output or '', re.M)
+    state = 'TIMEOUT' if code == 124 else (found.group(1) if found else '')
+    return {
+        'PLACEHOLDER': bgp_retry_message(),
+        'NONE': 'bgp.tools 没有这个地址的可用路由路径图。',
+        'TIMEOUT': 'BGP 图获取超时，bgp.tools 没有在限定时间内完成响应，请稍后再试。',
+        'UNAVAILABLE': 'bgp.tools 暂时不可用或返回了无效内容，请稍后再试。',
+    }.get(state) or trim_log(output, 1000) or f'BGP 生成失败：{code}'
+
+
+def chart_tool_path(name, configured):
+    """Prefer the bundled tool. DATA_DIR/tools only ever held copies made by old
+    versions, which would silently miss fixes; any other path is a real override."""
+    if configured != DATA_DIR / 'tools' / name and configured.is_file():
+        return configured
+    bundled = Path(__file__).resolve().parent / 'tools' / name
+    if bundled.is_file():
+        return bundled
+    raise RuntimeError(f'内置工具 {name} 不存在，请使用项目 Dockerfile 构建镜像。')
+
+
 async def ensure_bgp_tool():
-    if BGP_FETCH.exists():
-        return
-    bundled = Path('/app/tools/bgp_fetch.py')
-    if bundled.exists():
-        BGP_FETCH.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(bundled, BGP_FETCH)
-        os.chmod(BGP_FETCH, 0o755)
-        return
-    raise RuntimeError('BGP 工具不存在。请使用项目 Dockerfile 构建镜像，或设置 BGP_FETCH 指向 bgp_fetch.py。')
+    return chart_tool_path('bgp_fetch.py', BGP_FETCH)
 
 
 async def ensure_ippure_tool():
+    """Check dependencies only. Installing packages at runtime is never attempted."""
     if not shutil.which('node'):
         raise RuntimeError('容器里没有 node，无法运行 IPPure。请使用项目 Dockerfile 构建镜像。')
-    if not IPPURE_DOWNLOAD.exists():
-        bundled = Path('/app/tools/download_ippure.js')
-        if bundled.exists():
-            IPPURE_DOWNLOAD.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(bundled, IPPURE_DOWNLOAD)
-            os.chmod(IPPURE_DOWNLOAD, 0o755)
-        else:
-            raise RuntimeError('IPPure 工具不存在。请使用项目 Dockerfile 构建镜像，或设置 IPPURE_DOWNLOAD 指向 download_ippure.js。')
-    try:
-        code, _ = await run_subprocess([
-            'node', '-e',
-            'const fs=require("fs"); const paths=[process.env.CHROMIUM_PATH,"/usr/bin/chromium","/usr/bin/chromium-browser","/usr/bin/google-chrome","/usr/bin/google-chrome-stable"].filter(Boolean); '
-            'if(paths.some(p=>fs.existsSync(p))){process.exit(0)}; '
-            'const {chromium}=require("playwright"); const p=chromium.executablePath(); console.log(p); process.exit(fs.existsSync(p)?0:2)'
-        ], timeout=20)
-        if code != 0:
-            raise RuntimeError('missing playwright browser')
-    except Exception:
-        code, out = await run_subprocess(['bash', '-lc', 'npm install -g playwright@1.59.1 && PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-/ms-playwright} npx playwright install chromium chromium-headless-shell'], timeout=600)
-        if code != 0:
-            raise RuntimeError('Playwright 自动安装失败：\n' + trim_log(out, 1000))
+    tool = chart_tool_path('download_ippure.js', IPPURE_DOWNLOAD)
+    code, _ = await run_subprocess([
+        'node', '-e',
+        'const fs=require("fs"); const {chromium}=require("playwright"); '
+        'const paths=[process.env.CHROMIUM_PATH,"/usr/bin/chromium","/usr/bin/chromium-browser","/usr/bin/google-chrome","/usr/bin/google-chrome-stable",chromium.executablePath()]; '
+        'process.exit(paths.some(p=>p&&fs.existsSync(p))?0:2)'
+    ], timeout=20)
+    if code != 0:
+        raise RuntimeError('Playwright 或 Chromium 不可用，无法运行 IPPure。请使用项目 Dockerfile 重新构建镜像；不会在运行时自动安装。')
+    return tool
 
 
 def build_bgp_relay_config(server):
@@ -2543,12 +3132,12 @@ def build_bgp_relay_config(server):
 
 
 async def generate_bgp_png(ip, relay_server=None):
-    await ensure_bgp_tool()
+    tool = await ensure_bgp_tool()
     BGP_OUT_ROOT.mkdir(parents=True, exist_ok=True)
     outdir = Path(tempfile.mkdtemp(prefix='bgp-', dir=str(BGP_OUT_ROOT)))
     complete = False
     try:
-        args = ['python3', str(BGP_FETCH), '--outdir', str(outdir)]
+        args = ['python3', str(tool), '--outdir', str(outdir)]
         if relay_server:
             relay = build_bgp_relay_config(relay_server)
             if relay:
@@ -2558,11 +3147,12 @@ async def generate_bgp_png(ip, relay_server=None):
                     json.dump(relay, handle)
                 args.extend(['--relay-config', str(relay_path)])
         args.append(ip)
-        code, out = await run_subprocess(args, timeout=120)
+        # An overridden tool outside the project still needs the shared target module.
+        env = {**os.environ, 'PYTHONPATH': str(Path(guko_chart_target.__file__).resolve().parent)}
+        # The tool stops itself at 100s, so its own classification arrives first.
+        code, out = await run_subprocess(args, timeout=120, env=env, stdout_only_codes=(0,))
         if code != 0:
-            if is_bgp_temporary_no_path(out):
-                raise RuntimeError(bgp_retry_message())
-            raise RuntimeError(trim_log(out, 1000) or f'BGP 生成失败：{code}')
+            raise RuntimeError(bgp_failure_message(code, out))
         png = parse_bgp_png(out, ip, outdir)
         if not png.exists() or png.stat().st_size <= 0:
             raise RuntimeError('BGP 图片生成后未找到文件')
@@ -2573,19 +3163,40 @@ async def generate_bgp_png(ip, relay_server=None):
             shutil.rmtree(outdir, True)
 
 
+IPPURE_MAX_PIXELS = 40_000_000
+
+
+def verified_ippure_png(output, ip, outdir):
+    """Accept only this run's confirmed-hidden export, and only if it fully decodes."""
+    lines = [line.strip() for line in (output or '').splitlines()]
+    if f'IPPURE_VERIFIED={ip}' not in lines:
+        raise RuntimeError('IPPure 未确认目标和 IP 隐藏状态，图片未发送')
+    png = next((Path(line) for line in reversed(lines) if line.endswith('.png')), None)
+    if not png or png.is_symlink() or not png.is_file() or png.resolve().parent != Path(outdir).resolve():
+        raise RuntimeError('IPPure 图片生成后未找到文件')
+    try:
+        with Image.open(png) as im:
+            if im.format != 'PNG' or im.width * im.height > IPPURE_MAX_PIXELS:
+                raise ValueError('unexpected image')
+            im.load()
+    except Exception as exc:
+        raise RuntimeError('IPPure 图片损坏或尺寸异常，未发送') from exc
+    return png
+
+
 async def generate_ippure_png(ip):
-    await ensure_ippure_tool()
+    tool = await ensure_ippure_tool()
     IPPURE_TMP_ROOT.mkdir(parents=True, exist_ok=True)
     outdir = Path(tempfile.mkdtemp(prefix='ippure-', dir=str(IPPURE_TMP_ROOT)))
     complete = False
     try:
-        code, out = await run_subprocess(['node', str(IPPURE_DOWNLOAD), '--ip', ip, '--outdir', str(outdir)], timeout=120)
+        code, out = await run_subprocess(
+            ['node', str(tool), '--ip', ip, '--outdir', str(outdir)], timeout=120, stdout_only_codes=(0,))
+        if code == 124:
+            raise RuntimeError('IPPure 页面加载或导出超时，请稍后再试')
         if code != 0:
             raise RuntimeError(trim_log(out, 1000) or f'IPPure 生成失败：{code}')
-        candidates = [Path(line.strip()) for line in (out or '').splitlines() if line.strip().endswith('.png')]
-        png = candidates[-1] if candidates else None
-        if not png or not png.exists() or png.stat().st_size <= 0:
-            raise RuntimeError('IPPure 图片生成后未找到文件')
+        png = await asyncio.to_thread(verified_ippure_png, out, ip, outdir)
         complete = True
         return png
     finally:
@@ -2672,42 +3283,69 @@ async def send_png_and_cleanup(bot, chat_id, png, cleanup_dir=None):
         if cleanup_dir:
             await asyncio.to_thread(shutil.rmtree, str(cleanup_dir), True)
 
-async def run_bgp_task(bot, chat_id, s, jid, allow_relay=True):
-    key = (server_id(s), 'bgp')
+async def notify_chart(bot, chat_id, jid, text, **kwargs):
+    """A failed notice is a delivery problem; it never changes the task result."""
+    try:
+        await bot.send_message(chat_id, text, **kwargs)
+        return True
+    except Exception as exc:
+        JOBS[jid].setdefault('delivery_error', f'消息发送失败：{type(exc).__name__}')
+        return False
+
+
+def archive_chart(s, kind, jid, src, suffix, clear=True):
+    """Return the archived path, or None after recording why there is no archive."""
+    try:
+        saved = persist_result_file(s, kind, src, suffix, clear, jid=jid)
+    except Exception:
+        saved = None
+    if not saved:
+        JOBS[jid]['artifact_error'] = '结果图归档失败；检测执行状态未被替换'
+    return saved
+
+
+async def run_chart_task(bot, chat_id, s, jid, kind, label, generate):
+    """Generate, archive and deliver one chart; only generation decides the status."""
+    key = (server_id(s), kind)
+    name = safe(s.get('name'))
     cleanup_dir = None
     try:
-        ip = s.get('host')
-        png = await generate_bgp_png(ip, s if allow_relay else None)
+        try:
+            ip, host = await resolve_target_to_ipv4(s.get('host'))
+            JOBS[jid]['target'] = f'{host} → {ip}' if host else ip
+            png = await generate(ip)
+        except Exception as e:
+            JOBS[jid].update({'status': 'failed', 'log': repr(e)})
+            await notify_chart(bot, chat_id, jid, f"❌ {name} {label}失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
+            return
         cleanup_dir = Path(png).parent
-        saved = persist_result_file(s, 'bgp', png, '.png')
-        JOBS[jid].update({'status': 'done', 'log': str(png), 'media_path': saved})
-        await send_png_and_cleanup(bot, chat_id, png, cleanup_dir)
-    except Exception as e:
-        JOBS[jid].update({'status': 'failed', 'log': repr(e)})
-        await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} BGP 图失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
+        JOBS[jid].update({'status': 'done', 'log': f'{label}已生成'})
+        saved = archive_chart(s, kind, jid, png, '.png')
+        if saved:
+            JOBS[jid]['media_path'] = saved
+        try:
+            await send_png_and_cleanup(bot, chat_id, png, cleanup_dir)
+        except Exception as exc:
+            JOBS[jid]['delivery_error'] = f'图片发送失败：{type(exc).__name__}'
+            hint = '结果图已归档，可在历史中重新发送。' if saved else '结果图也未能归档，需要重新生成。'
+            await notify_chart(bot, chat_id, jid, f'⚠️ {name} {label}已生成，但图片发送失败。{hint}', parse_mode=ParseMode.HTML)
+            return
+        if host:
+            # Separate from the picture: an IPPure image with a hidden IP stays shareable.
+            await notify_chart(bot, chat_id, jid, f'{label}本次使用的地址：{safe(host)} → <code>{safe(ip)}</code>', parse_mode=ParseMode.HTML)
     finally:
         if cleanup_dir:
             shutil.rmtree(cleanup_dir, True)
         finish_job(jid, key)
+
+
+async def run_bgp_task(bot, chat_id, s, jid, allow_relay=True):
+    await run_chart_task(bot, chat_id, s, jid, 'bgp', 'BGP 图',
+                         lambda ip: generate_bgp_png(ip, s if allow_relay else None))
 
 
 async def run_ippure_task(bot, chat_id, s, jid):
-    key = (server_id(s), 'ippure')
-    cleanup_dir = None
-    try:
-        ip = s.get('host')
-        png = await generate_ippure_png(ip)
-        cleanup_dir = Path(png).parent
-        saved = persist_result_file(s, 'ippure', png, '.png')
-        JOBS[jid].update({'status': 'done', 'log': str(png), 'media_path': saved})
-        await send_png_and_cleanup(bot, chat_id, png, cleanup_dir)
-    except Exception as e:
-        JOBS[jid].update({'status': 'failed', 'log': repr(e)})
-        await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} IPPure 图失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
-    finally:
-        if cleanup_dir:
-            shutil.rmtree(cleanup_dir, True)
-        finish_job(jid, key)
+    await run_chart_task(bot, chat_id, s, jid, 'ippure', 'IPPure 图', generate_ippure_png)
 
 
 def ip_tools_markup(ip):
@@ -2737,16 +3375,35 @@ def ipquality_ansi_reports(output):
     starts = [i for i, line in enumerate(lines)
               if re.search(r'IP质量体检报告|IP QUALITY CHECK REPORT', strip_ansi(line))]
     reports = []
+    seen = set()
     for index, start in enumerate(starts):
-        end = starts[index + 1] - 1 if index + 1 < len(starts) else len(lines)
+        end = starts[index + 1] if index + 1 < len(starts) else len(lines)
+        body = strip_ansi('\n'.join(lines[start:end]))
+        candidates = [u for u in extract_urls(body) if 'report.check.place/ip/' in u.lower()]
+        url = candidates[0] if candidates else None
+        if url and not re.fullmatch(r'https://Report\.Check\.Place/ip/[A-Za-z0-9_-]+\.svg', url):
+            continue  # A truncated upload link is not evidence for Lite either.
         section = '\n'.join(lines[max(0, start - 1):end])
-        url = next((u for u in extract_urls(strip_ansi(section))
-                    if re.fullmatch(r'https://Report\.Check\.Place/ip/[A-Za-z0-9_-]+\.svg', u)), None)
         try:
-            reports.append((url, extract_ip_ansi_report(section, url)))
+            raw = extract_ip_ansi_report(section, url)
         except ValueError:
-            # A title alone is not a report, especially when a dual run times out.
             continue
+        # Header + URL/footer alone is not a result. Look only for a nonempty
+        # intervening row, not for any particular vendor, score or layout.
+        has_content = False
+        for row in body.split('\n')[1:]:
+            if (url and url in row) or re.search(r'感谢使用xy系列脚本|Thanks for running xy scripts!', row):
+                break
+            if re.search(r'[^\W_]', row):
+                has_content = True
+                break
+        identity = url or strip_ansi(raw).strip()
+        if not has_content or identity in seen:
+            continue
+        seen.add(identity)
+        reports.append((url, raw))
+        if len(reports) == 2:  # at most one image per IP family
+            break
     return reports
 
 
@@ -2983,22 +3640,30 @@ def nodequality_stdout_logs(output, selected):
     return logs
 
 
-async def send_ansi_report_images(bot, chat_id, report_links, prefix, raw_logs):
-    """New reports use ANSI only; legacy SVG helper/history stay compatible."""
-    out_dir = Path('/tmp/guko-results')
-    out_dir.mkdir(parents=True, exist_ok=True)
-    sent = []
+async def send_ansi_report_images(bot, chat_id, report_links, prefix, raw_logs, *, server, jid):
     kinds = {label: kind for label, kind, _bit, _filename in NQ_ANSI_REPORTS}
-    for label, url in report_links:
-        kind = kinds[label]
-        raw = raw_logs.get(kind)
-        if not raw:
-            raise RuntimeError(f'{label} 缺少原始 ANSI 日志')
-        png = out_dir / f'{prefix}-{kind}-{time.time_ns()}.png'
-        await render_ansi_png(raw, png, kind=kind)
-        await send_telegram_photo(bot, chat_id, png)
-        sent.append((label, url, png))
-    return sent
+    job = JOBS[jid]
+    with tempfile.TemporaryDirectory(prefix='guko-img-') as temp:
+        for label, url in report_links:
+            kind = kinds[label]
+            raw = raw_logs.get(kind)
+            if not raw:
+                raise RuntimeError(f'{label} 缺少原始 ANSI 日志')
+            png = Path(temp) / f'{kind}.png'
+            await render_ansi_png(raw, png, kind=kind)
+            try:
+                saved = persist_result_file(server, 'nq', png, f'-{label}.png', clear=False, jid=jid)
+                if saved:
+                    job.setdefault('media_paths', []).append(saved)
+                else:
+                    job['artifact_error'] = '分项图片未能归档'
+            except Exception:
+                job['artifact_error'] = '分项图片未能归档'
+            try:
+                await send_telegram_photo(bot, chat_id, png)
+            except Exception as exc:
+                job['delivery_error'] = '分项图片发送失败'
+                raise RuntimeError('分项图片发送失败') from exc
 
 
 async def send_report_images(bot, chat_id, report_links, prefix):
@@ -3102,35 +3767,83 @@ def format_proxy_config_html(body):
     return '\n'.join(out).strip()
 
 
+def proxy_endpoint(s):
+    cfg = ssh_config(s)
+    host, port, user = cfg['host'], cfg['port'], cfg['user']
+    if not host or not user or not 1 <= port <= 65535:
+        raise ValueError('无效 SSH 目标')
+    return host, port, user
+
+
+def pinned_proxy_server(s, endpoint):
+    # ssh_args and ssh_env_for reload inventory defaults independently. Never
+    # let newly inherited settings redirect a later stage of this operation.
+    host, port, user = endpoint
+    return dict(s, ssh=dict(s.get('ssh') or {}, host=host, port=port, user=user))
+
+
+def kat_binding(s, kind):
+    return {'server_id':server_id(s), 'kind':kind, 'endpoint':proxy_endpoint(s),
+            'host_hash':hashlib.sha256(str(s.get('host')).encode()).hexdigest(),
+            'default_port':os.environ.get('GUKO_'+kind.upper()+'_DEFAULT_PORT', '').strip()}
+
+
+def kat_snapshot_id(plan):
+    # Do not put remote payloads, credentials or parsed configs into tickets.
+    return plan['digest'], tuple(sorted(plan['config_hashes'].items()))
+
+
+def kat_matches(s, decision):
+    try:
+        return bool(s) and all(decision.get(k) == v for k,v in kat_binding(s, decision['kind']).items())
+    except Exception:
+        return False
+
+
+def check_kat_target(decision):
+    current = find_server_by_id(decision['server_id'])
+    if not kat_matches(current, decision) or decision.get('expires', float('inf')) <= time.time():
+        kat_proxy.reject('服务器信息已变化或确认过期；请重新只读检查后确认')
+
+
 def valid_kat_confirmation(token, user_id, chat_id):
     now = time.time()
     for key, item in list(KAT_INSTALL_CONFIRMATIONS.items()):
-        if item['expires'] < now:
+        if item['expires'] <= now:
             KAT_INSTALL_CONFIRMATIONS.pop(key, None)
     item = KAT_INSTALL_CONFIRMATIONS.get(token)
     if (not item or item['user_id'] != user_id or item['chat_id'] != chat_id
-            or item['kind'] not in kat_proxy.KINDS):
+            or item['kind'] not in kat_proxy.KINDS or not item.get('snapshot_id')):
         return None
     return item
 
 
-async def offer_kat_install(bot, chat_id, s, kind, requester):
+async def offer_kat_install(bot, chat_id, s, kind, requester, *, binding, plan):
     if requester is None:
         return
+    kat_proxy.require_installable(plan)
+    check_kat_target(binding)
+    host, port, user = binding['endpoint']
+    kat_proxy.install_arguments(kind, host, binding['default_port'])
     if len(KAT_INSTALL_CONFIRMATIONS) >= 128:
         oldest = min(KAT_INSTALL_CONFIRMATIONS, key=lambda key: KAT_INSTALL_CONFIRMATIONS[key]['expires'])
         KAT_INSTALL_CONFIRMATIONS.pop(oldest, None)
     token = os.urandom(16).hex()
-    KAT_INSTALL_CONFIRMATIONS[token] = {'server_id':server_id(s), 'kind':kind,
-        'user_id':requester, 'chat_id':chat_id, 'expires':time.time()+600,
-        'host_hash':hashlib.sha256(str(s.get('host')).encode()).hexdigest()}
-    await bot.send_message(chat_id,
-        f'{s.get("name")}：完整只读发现未找到Kat受管 {kind} 入站（附加入站不替代受管入站）。\n'
-        '是否明确安装这个协议？仅追加缺失受管入站并热重载，无kat.service时才创建服务并启动；缺前置依赖停止，不安装依赖、不升级已有共享内核，不改变其它入站。\n'
-        '确认仅对本服务器/本协议有效，10分钟后失效。',
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton('✅ 确认新安装 Kat '+kind, callback_data='katinstall:'+token)],
-            [InlineKeyboardButton('取消，返回操作面板', callback_data='srv:'+server_id(s))]]))
+    KAT_INSTALL_CONFIRMATIONS[token] = dict(binding, user_id=requester, chat_id=chat_id,
+        snapshot_id=kat_snapshot_id(plan), expires=time.time()+600)
+    address = '['+host+']' if ':' in host else host
+    try:
+        await bot.send_message(chat_id,
+            f'{s.get("name")}：完整只读发现未找到Kat受管 {kind} 入站（附加入站不替代受管入站）。\n'
+            f'SSH：{user}@{address}:{port} · 入站端口：{binding["default_port"] or "自动"}\n'
+            '是否明确安装这个协议？仅追加缺失受管入站并热重载，无kat.service时才创建服务并启动；缺前置依赖停止，不安装依赖、不升级已有共享内核，不改变其它入站。\n'
+            '确认仅对本服务器/本协议及本次快照有效，10分钟后失效。',
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton('✅ 确认新安装 Kat '+kind, callback_data='katinstall:'+token)],
+                [InlineKeyboardButton('取消，返回操作面板', callback_data='srv:'+server_id(s))]]))
+    except (Exception, asyncio.CancelledError):
+        KAT_INSTALL_CONFIRMATIONS.pop(token, None)
+        raise
 
 
 async def kat_transport(s, command, *, timeout=180, limit=kat_proxy.MAX_WIRE):
@@ -3143,11 +3856,11 @@ async def kat_transport(s, command, *, timeout=180, limit=kat_proxy.MAX_WIRE):
 async def read_kat_snapshot(s, kind):
     code, raw = await kat_transport(s, kat_proxy.collector_command())
     if code != kat_proxy.SNAPSHOT_EXIT:
-        kat_proxy.reject()
+        kat_proxy.reject(kat_proxy.SETUP_ERRORS.get(code, kat_proxy.ERROR))
     plan = kat_proxy.discovery(raw)
     code, raw = await kat_transport(s, kat_proxy.config_command(plan))
     if code != kat_proxy.SNAPSHOT_EXIT:
-        kat_proxy.reject()
+        kat_proxy.reject(kat_proxy.SETUP_ERRORS.get(code, kat_proxy.ERROR))
     nodes = kat_proxy.parse_nodes(kind, plan, raw)
     paths = sorted({p for n in nodes if n.get('tls_paths') for p in n['tls_paths']})
     if paths:
@@ -3177,188 +3890,252 @@ async def send_kat_output(bot, chat_id, text):
         await bot.send_message(chat_id, '<pre>'+chunk+'</pre>', parse_mode=ParseMode.HTML)
 
 
+async def proxy_delivery(job, send):
+    try:
+        await send
+    except asyncio.CancelledError:
+        job['delivery_error'] = '代理报告交付已取消；执行状态保留'
+        raise
+    except Exception:
+        job['delivery_error'] = '代理报告或后续提示未完整发送；执行状态保留，不自动重做'
+
+
+async def confirmed_kat_snapshot(s, decision):
+    check_kat_target(decision)
+    kind = decision['kind']
+    plan, nodes = await read_kat_snapshot(s, kind)
+    kat_proxy.require_installable(plan)
+    if kat_snapshot_id(plan) != decision['snapshot_id'] or kat_proxy.is_installed(kind, plan, nodes):
+        kat_proxy.reject('Kat初次快照已变化，安装确认失效；请重新只读检查后确认')
+    return plan
+
+
+async def install_kat_once(s, jid, decision):
+    # The caller owns the cross-protocol lock through the independent readback.
+    kind = decision['kind']
+    host, port = decision['endpoint'][0], decision['default_port']
+    plan = await confirmed_kat_snapshot(s, decision)
+    code, answer = await kat_transport(s, kat_proxy.preflight_command(), limit=4096)
+    if code != 0 or answer.strip() != 'GUKO_KAT_PREFLIGHT_OK':
+        kat_proxy.reject(kat_proxy.SETUP_ERRORS.get(code, 'Kat前置条件探测失败；未安装'))
+    source = await resolve_tool(jid, tool_sources.kat_install_source, plan['core'])
+    source['installation_executed'] = False
+    before = await confirmed_kat_snapshot(s, decision)
+    check_kat_target(decision)
+    probe = kat_proxy.capabilities_command(kind, host, port, before, source)
+    try:
+        code, answer = await kat_transport(s, probe, timeout=kat_proxy.PROBE_TIMEOUT, limit=kat_proxy.MAX_CAPABILITIES)
+    except asyncio.TimeoutError:
+        kat_proxy.reject('Kat能力探测会话超时；未安装')
+    except Exception:
+        kat_proxy.reject('Kat能力探测传输失败或输出越界；未安装')
+    if code != 0:
+        kat_proxy.reject(kat_proxy.SETUP_ERRORS.get(code, 'Kat能力探测会话异常；未安装'))
+    digest = kat_proxy.validate_capabilities(answer, kind, host, port, existing=before['core'] is not None)
+    command = kat_proxy.install_command(kind, host, port, before, source, digest)
+    check_kat_target(decision)
+    source.update(installation_attempted=True, installation_executed=None,
+                  installer_exit_code=None, installation_result='unknown')
+    # Missing or inconsistent SSH completion is not proof of a failed install,
+    # even if a new node is visible. Never dispatch the command again.
+    cancelled = False
+    outcome = 'Kat安装结果未知（超时或传输中断）；不自动重试。'
+    try:
+        code, answer = await kat_transport(s, command, timeout=kat_proxy.INSTALL_TIMEOUT, limit=4096)
+        match = re.fullmatch(r'GUKO_KAT_INSTALL_RC:([0-9]{1,3})\s*', answer)
+        if match and int(match[1]) == code and code != 255:
+            source.update(installation_executed=True, installer_exit_code=code)
+            JOBS[jid]['exit_code'] = code
+            if code not in (124, 137):
+                source['installation_result'] = 'exited' if code == 0 else 'failed'
+                outcome = '' if code == 0 else f'Kat安装命令退出码 {code}；不自动重试。'
+        elif not match and code in kat_proxy.SETUP_ERRORS:
+            # A truncated installer frame can share a setup failure's exit code.
+            outcome = 'Kat安装结果未知（无完成标记）；不自动重试。准备阶段对应诊断：' + kat_proxy.SETUP_ERRORS[code]
+    except asyncio.CancelledError:
+        cancelled = True
+    except Exception:
+        pass  # Transport exception text may contain credentials.
+    source['verification'] = 'unconfirmed'
+    try:
+        try:
+            plan, nodes = await asyncio.wait_for(read_kat_snapshot(s, kind), kat_proxy.READBACK_TIMEOUT)
+            expected = source['server']
+            if (not plan['core'] or plan['core']['sha256'] != expected['sha256']
+                    or plan['core']['version'] != expected['version'].lstrip('v')):
+                kat_proxy.reject('安装后Kat内核身份未匹配冻结记录')
+            kat_proxy.verify_install(kind, before, plan, nodes)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, kat_proxy.KatError) else '限时只读回读未完成'
+            kat_proxy.reject(outcome + 'Kat安装未核实：' + reason + '；请手动检查，不自动重试')
+        expected['observed_after'] = {'version':plan['core']['version'], 'sha256':plan['core']['sha256']}
+        source['verification'] = 'configuration verified'
+        return plan, nodes, outcome
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 async def run_kat_task(bot, chat_id, s, jid, kind, action, requester, ticket):
     key = (server_id(s), kind)
     job = JOBS[jid]
     try:
         if kind not in kat_proxy.KINDS or action not in ('view','ensure','install','kat-confirmed'):
             kat_proxy.reject('不支持的Kat动作，未执行远程命令')
-        authorized = None
-        if action == 'kat-confirmed':
-            authorized = valid_kat_confirmation(ticket, requester, chat_id)
-            if (not authorized or authorized['server_id'] != server_id(s) or authorized['kind'] != kind
-                    or authorized['host_hash'] != hashlib.sha256(str(s.get('host')).encode()).hexdigest()):
+        installing = action == 'kat-confirmed'
+        if installing:
+            decision = valid_kat_confirmation(ticket, requester, chat_id)
+            if not decision or decision['kind'] != kind:
                 kat_proxy.reject('Kat安装确认失效，未执行安装')
-            KAT_INSTALL_CONFIRMATIONS.pop(ticket, None)  # consume exactly once
-        plan, nodes = await read_kat_snapshot(s, kind)
-        installed_now = False
-        installation_attempted = False
-        install_rc = None
-        if authorized:
-            kat_proxy.require_installable(plan)
-        if not kat_proxy.is_installed(kind, plan, nodes) and authorized:
-            code, answer = await kat_transport(s, kat_proxy.preflight_command(), limit=4096)
-            if code != 0 or answer.strip() != 'GUKO_KAT_PREFLIGHT_OK':
-                kat_proxy.reject('Kat新装缺前置条件：需要root/Linux amd64/systemd及已有下载工具；未安装依赖或变更服务')
-            source = await resolve_tool(jid, tool_sources.kat_install_source, plan['core'])
-            # Re-discover AFTER source resolution; changed authority/JSON stops.
-            fresh_plan, fresh_nodes = await read_kat_snapshot(s, kind)
-            kat_proxy.require_installable(fresh_plan)
-            if kat_proxy.is_installed(kind, fresh_plan, fresh_nodes):
-                plan, nodes = fresh_plan, fresh_nodes
-                job['tool_source']['installation_executed'] = False
-            else:
-                if fresh_plan['digest'] != plan['digest'] or fresh_plan['config_hashes'] != plan['config_hashes']:
-                    kat_proxy.reject('Kat发现信息变化，安装已停止；请重新检查后确认')
-                default_port = os.environ.get('GUKO_'+kind.upper()+'_DEFAULT_PORT', '').strip()
-                probe = kat_proxy.capabilities_command(kind, s.get('host'), default_port, fresh_plan, source)
-                code, answer = await kat_transport(s, probe, timeout=420, limit=kat_proxy.MAX_CAPABILITIES)
-                if code != 0:
-                    kat_proxy.reject(kat_proxy.MANAGE_REQUIRED if fresh_plan['core'] else kat_proxy.MANAGE_UNSUPPORTED)
-                capability_hash = kat_proxy.validate_capabilities(answer, kind, s.get('host'), default_port, existing=fresh_plan['core'] is not None)
-                command = kat_proxy.install_command(kind, s.get('host'), default_port, fresh_plan, source, capability_hash)
-                installation_attempted = True
-                job['tool_source']['installation_attempted'] = True
-                code, answer = await kat_transport(s, command, timeout=1600, limit=4096)
-                match = re.fullmatch(r'GUKO_KAT_INSTALL_RC:([0-9]+)\s*', answer)
-                install_rc = int(match[1]) if match else None
-                job['tool_source']['installation_executed'] = True if match is not None else None
-                job['tool_source']['installer_exit_code'] = install_rc
-                # Never declare success based on manager text. Always reread
-                # real units/configs, even when the installer failed or timed out.
-                plan, nodes = await read_kat_snapshot(s, kind)
-                expected = source['server']
-                if (not plan['core'] or plan['core']['sha256'] != expected['sha256']
-                        or plan['core']['version'] != expected['version'].lstrip('v')):
-                    kat_proxy.reject('安装后Kat内核身份未匹配冻结记录，已停止，不自动重试/升级')
-                kat_proxy.verify_install(kind, fresh_plan, plan, nodes)
-                source['server']['observed_after'] = {'version':plan['core']['version'], 'sha256':plan['core']['sha256']}
-                installed_now = code == 0 and install_rc == 0
-                if not nodes:
-                    kat_proxy.reject('Kat安装未得到所选协议的可靠配置；未宣称成功，请手动检查')
+            KAT_INSTALL_CONFIRMATIONS.pop(ticket, None)
+            if not kat_matches(s, decision):
+                kat_proxy.reject('Kat安装目标变化，请重新只读检查后确认')
+            check_kat_target(decision)
+        else:
+            decision = kat_binding(s, kind)
+        endpoint = decision['endpoint']
+        target = pinned_proxy_server(s, endpoint)
+        if installing:
+            # Different inventory IDs or users can reach the same kat.service.
+            lock = KAT_WRITE_LOCKS.setdefault((endpoint[0].lower(), endpoint[1]), asyncio.Lock())
+            async with lock:
+                plan, nodes, outcome = await install_kat_once(target, jid, decision)
+        else:
+            plan, nodes = await read_kat_snapshot(target, kind)
         job['proxy_snapshot'] = {'backend':'kat', 'kernel_record':plan['core'],
             'instances':[{'unit':n['unit'],'config':n['path'],'inbound':n['index'],'state':n['state']} for n in nodes],
             'claim':'configuration files only; connectivity/effective credentials not verified'}
-        if not nodes:
-            output = '未安装所选Kat协议；本次仅完成只读发现，没有安装或修改。'
-            job.update(status='done',log=output,target='view')
-            await bot.send_message(chat_id, output)
+        if nodes:
+            output, complete = kat_proxy.render(kind, endpoint[0], nodes)
+        else:
+            output, complete = '未发现所选Kat协议；本次仅完成只读检查，没有安装或修改。', True
+        if installing:
+            complete = complete and not outcome and all(n['state'] == 'active' for n in nodes)
+            if outcome:
+                output = outcome + '以下仅为已回读的当前配置，不代表安装成功。\n' + output
+            else:
+                output = ('Kat新安装后只读回读（非连通性测试）。\n' if complete else 'Kat安装后存在停止/unsupported状态，未宣称成功。\n') + output
+        offer = not installing and not kat_proxy.is_installed(kind, plan, nodes)
+        if offer:
             try:
                 kat_proxy.require_installable(plan)
-            except (kat_proxy.KatError, tool_sources.SourceError) as exc:
-                job['log'] += '\n' + str(exc)
-                await bot.send_message(chat_id, str(exc))
-            else:
-                await offer_kat_install(bot, chat_id, s, kind, requester)
-            return
-        output, complete = kat_proxy.render(kind, s.get('host'), nodes)
-        if action == 'kat-confirmed' and installation_attempted and not installed_now:
-            output = '安装命令未成功完成；以下仅为当前可读取配置，不代表安装成功。\n'+output
-            complete = False
-        if installed_now:
-            # A created but stopped/failed unit must not be called install success.
-            if not all(n['state']=='active' for n in nodes):
-                complete = False
-            output = ('Kat新安装后只读回读（非连通性测试）。\n' if complete else 'Kat安装后存在停止/unsupported状态，未宣称成功。\n')+output
+                check_kat_target(decision)
+            except kat_proxy.KatError as exc:
+                offer = False
+                output += '\n' + str(exc)
         job.update(status='done' if complete else 'failed', log=output, target=action)
-        root = kind_result_dir(s, kind)
-        try:
-            root.mkdir(parents=True,exist_ok=True,mode=0o700)
-            path = root/(jid+'.txt')
-            with path.open('x',encoding='utf-8') as handle:
-                os.chmod(path,0o600);handle.write(output)
-            job['proxy_report_path'] = str(path)
-        except Exception:
-            job['artifact_error'] = 'Kat完整历史报告未能保存；未重新运行或伪造历史'
-        await send_kat_output(bot, chat_id, output)
-        if not installation_attempted and not kat_proxy.is_installed(kind, plan, nodes):
+        if nodes:
             try:
-                kat_proxy.require_installable(plan)
-            except (kat_proxy.KatError, tool_sources.SourceError) as exc:
-                await bot.send_message(chat_id, str(exc))
-            else:
-                await offer_kat_install(bot, chat_id, s, kind, requester)
+                root = kind_result_dir(s, kind)
+                root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path = root/(jid+'.txt')
+                with path.open('x', encoding='utf-8') as handle:
+                    os.chmod(path, 0o600)
+                    handle.write(output)
+                job['proxy_report_path'] = str(path)
+            except Exception:
+                job['artifact_error'] = 'Kat完整历史报告未能保存；未重新运行或伪造历史'
+        await proxy_delivery(job, send_kat_output(bot, chat_id, output))
+        if offer and not job.get('delivery_error'):
+            await proxy_delivery(job, offer_kat_install(bot, chat_id, s, kind, requester, binding=decision, plan=plan))
         if job.get('tool_source'):
-            await bot.send_message(chat_id, tool_source_html(job), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    except (kat_proxy.KatError, tool_sources.SourceError) as exc:
-        job.update(status='failed',log=str(exc),target=action)
-        await bot.send_message(chat_id, '❌ '+str(exc))
+            async def send_source():
+                await bot.send_message(chat_id, tool_source_html(job), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            await proxy_delivery(job, send_source())
     except asyncio.CancelledError:
-        job.update(status='failed',log='Kat任务已取消；未重试安装，请只读检查当前状态',target=action)
+        if not job.get('delivery_error'):
+            job.update(status='failed', log='Kat任务已取消；若已发出安装则结果未知，不自动重试，请只读检查', target=action)
         raise
-    except Exception:
-        # Do not leak snapshots, installer output, SSH addresses or secrets.
-        job.update(status='failed',log='Kat任务未完成；已停止且不回退旧后端/自动重试',target=action)
-        await bot.send_message(chat_id, '❌ Kat任务未完成；已停止，请手动检查。')
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, (kat_proxy.KatError, tool_sources.SourceError)) else 'Kat任务未完成；请只读检查，不回退旧后端或自动重试'
+        job.update(status='failed', log=message, target=action)
+        await proxy_delivery(job, bot.send_message(chat_id, '❌ '+message))
     finally:
-        finish_job(jid,key)
+        finish_job(jid, key)
+
+
+async def snell_readback(s, code, out, *, new_install=False, expected_port=''):
+    if new_install:
+        code, out = await run_subprocess(ssh_args(s, snapshot_command('snell'), tty=False),
+                                         timeout=90, env=ssh_env_for(s), stdout_only_codes=(SNAPSHOT_EXIT,))
+    if code != SNAPSHOT_EXIT:
+        raise ProxyReadError('新装未回读到有效配置' if new_install else ('未安装，暂无配置' if code == 10 else READ_ERROR))
+    files = parse_snapshot('snell', out)
+    host = s['ssh']['host']
+    render_snapshot('snell', host, files)  # Validate before invoking even local -v.
+    version_code, version_out = await run_subprocess(
+        ssh_args(s, snell_version_command(), tty=False), timeout=15, env=ssh_env_for(s), stdout_only_codes=(0,))
+    return render_snapshot('snell', host, files, version_out if version_code == 0 else '',
+                           new_install=new_install, expected_port=expected_port)
 
 
 async def run_proxy_tool_task(bot, chat_id, s, jid, kind, action, mode=None, requester=None, install_ticket=None):
-    if action not in ('view', 'ensure', 'install', 'kat-confirmed'):
-        JOBS[jid].update(status='failed', log='未知代理操作，未执行远程命令')
-        finish_job(jid, (server_id(s), kind))
-        return
     if kind in kat_proxy.KINDS:
         return await run_kat_task(bot, chat_id, s, jid, kind, action, requester, install_ticket)
-    if kind != 'snell':
-        JOBS[jid].update(status='failed', log='不支持的代理协议，未执行远程命令')
-        finish_job(jid, (server_id(s), kind))
-        return
     key = (server_id(s), kind)
-    tool = proxy_tool_config(kind)
+    job = JOBS[jid]
     try:
-        port = os.environ.get(f"GUKO_{kind.upper()}_DEFAULT_PORT", '').strip()
-        code, out = await run_subprocess(ssh_args(s, snapshot_command(kind), tty=False),
-                                         timeout=300, env=ssh_env_for(s), stdout_only_codes=(SNAPSHOT_EXIT,))
+        if kind != 'snell' or action not in ('view', 'ensure', 'install'):
+            job.update(status='failed', log='未知代理操作，未执行远程命令')
+            return
+        tool = proxy_tool_config(kind)
+        endpoint = proxy_endpoint(s)
+        target = pinned_proxy_server(s, endpoint)
+        code, out = await run_subprocess(ssh_args(target, snapshot_command(kind), tty=False),
+                                         timeout=300, env=ssh_env_for(target), stdout_only_codes=(SNAPSHOT_EXIT,))
+        new_install, outcome, port = False, '', ''
         if code == 10 and action != 'view':
+            port = os.environ.get('GUKO_SNELL_DEFAULT_PORT', '').strip()
+            if port and (not re.fullmatch('[0-9]{1,5}', port) or not 1 <= int(port) <= 65535):
+                raise ProxyReadError('Snell 默认端口不合法，已停止')
             source = await resolve_tool(jid, tool_sources.script_source, kind)
-            # Repeat the existing snapshot guard inside remote_command: a node
-            # installed between the two steps is still NEVER overwritten.
-            remote = remote_command(kind, action, tool['script_url'],
-                                    proxy_answers(kind, port, mode), s.get('host'), mode, port, source=source)
-            code, out = await run_subprocess(ssh_args(s, remote, tty=False), timeout=1800,
-                                             env=ssh_env_for(s), stdout_only_codes=(SNAPSHOT_EXIT,))
-        elif code == 10:
-            code, out = 23, 'GUKO_STATUS:未安装，暂无配置'
-        if code == SNAPSHOT_EXIT:
+            # Existing traces appearing during resolution bypass the manager.
+            remote = remote_command(kind, action, tool['script_url'], proxy_answers(kind, port, mode),
+                                    endpoint[0], mode, port, source=source)
+            if proxy_endpoint(s) != endpoint:
+                raise ProxyReadError('SSH 目标变化，已拒绝安装')
             try:
-                files = parse_snapshot(kind, out)
-                # Validate before invoking even Snell's read-only local -v.
-                out = render_snapshot(kind, s.get('host'), files)
-                if kind == 'snell':
-                    version_code, version_out = await run_subprocess(
-                        ssh_args(s, snell_version_command(), tty=False), timeout=15,
-                        env=ssh_env_for(s), stdout_only_codes=(0,))
-                    out = render_snapshot(kind, s.get('host'), files,
-                                          version_out if version_code == 0 else '')
-                code = 0
-            except ProxyReadError as error:
-                code, out = 23, 'GUKO_STATUS:' + str(error)
-        elif SNAPSHOT_HEADER in out:
-            # Interrupted collection must not expose even encoded credentials.
-            code, out = 23, 'GUKO_STATUS:' + READ_ERROR
-        sections = proxy_extract_config(out, kind)
-        ok = code == 0 and bool(sections)
-        JOBS[jid].update({'status': 'done' if ok else 'failed', 'log': out, 'target': action})
-        title = '当前配置'
-        if action in ('install', 'ensure') and 'GUKO_STATUS:未安装，开始安装' in out:
-            title = '安装完成' if ok else '安装失败'
-        elif not ok:
-            title = '读取失败'
-        icon = '✅' if ok else '❌'
-        msg = f"{icon} {safe(s.get('name'))} {safe(tool['name'])} {title}"
-        if not ok:
-            msg += f"（退出码 {safe(code)}）"
-        status_lines = [line.split(':', 1)[1] for line in strip_ansi(out or '').splitlines() if line.startswith('GUKO_STATUS:')]
-        status_text = '\n'.join(status_lines).strip()
-        if status_text:
-            msg += f"\n{safe(status_text)}"
-        msg += f"\n\n{format_proxy_config_html(sections)}"
-        await send_long_text(bot, chat_id, msg, parse_mode=ParseMode.HTML)
-    except Exception as e:
-        JOBS[jid].update({'status': 'failed', 'log': repr(e), 'target': action})
-        await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} {safe(tool['name'])} 任务失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
+                code, out = await run_subprocess(ssh_args(target, remote, tty=False), timeout=1800,
+                                                env=ssh_env_for(target), stdout_only_codes=(SNAPSHOT_EXIT,))
+            except Exception:
+                code, out = None, ''
+            new_install = code != SNAPSHOT_EXIT
+            if new_install:
+                job['exit_code'] = code
+                if code in (None, 124, 137, 255):
+                    outcome = 'Snell 安装结果未知；不自动重试。'
+                elif code != 0:
+                    outcome = f'Snell 安装命令退出码 {code}；不自动重试。'
+        try:
+            output = await snell_readback(target, code, out, new_install=new_install, expected_port=port)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, ProxyReadError) else '只读核验未完成'
+            raise ProxyReadError(outcome + reason) from None
+        if new_install:
+            title = outcome or '新配置、端口和版本已核验；未核实服务启动或连通性'
+        else:
+            title = '当前配置'
+        output = title + '\n' + output.split('\n', 1)[1]
+        job.update(status='failed' if outcome else 'done', log=output, target=action)
+        try:
+            preserve_tool_output(s, jid, kind, output)
+        except Exception:
+            job['artifact_error'] = 'Snell 报告保存失败；执行状态保留'
+        async def deliver_snell():
+            msg = ('❌ ' if outcome else '✅ ') + safe(s.get('name')) + ' ' + format_proxy_config_html(output)
+            if len(msg) <= 3500:
+                await send_long_text(bot, chat_id, msg, parse_mode=ParseMode.HTML)
+            else:
+                await send_original_output(bot, chat_id, output, job=job)
+        await proxy_delivery(job, deliver_snell())
+    except asyncio.CancelledError:
+        if not job.get('delivery_error'):
+            job.update(status='failed', log='Snell 任务已取消；若已发出安装则结果未知，请只读检查，不自动重试', target=action)
+        raise
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, (ProxyReadError, tool_sources.SourceError)) else 'Snell 任务未完成；请只读检查，不自动重试'
+        job.update(status='failed', log=message, target=action)
+        await proxy_delivery(job, bot.send_message(chat_id, '❌ Snell：' + message))
     finally:
         finish_job(jid, key)
 
@@ -3386,6 +4163,14 @@ async def send_original_output(bot, chat_id, output, *, job=None):
     # Untrusted text is HTML escaped. No three-chunk truncation, no guessed
     # business boundaries; used only when optional image/link extraction fails.
     plain = strip_ansi(output)
+    if len(plain) > 3500 and hasattr(bot, 'send_document'):
+        try:
+            await bot.send_document(chat_id, document=io.BytesIO(plain.encode()), filename='GUKO-output.txt')
+            return True
+        except Exception:
+            if job is not None:
+                job['delivery_error'] = '原始报告文件发送失败；执行状态/存档保留'
+            return False
     for start in range(0, len(plain), 500):
         try:
             await bot.send_message(chat_id, '<pre>'+safe(plain[start:start+500])+'</pre>', parse_mode=ParseMode.HTML)
@@ -3398,25 +4183,72 @@ async def send_original_output(bot, chat_id, output, *, job=None):
     return True
 
 
+def _measurement_issue(job, field, message):
+    previous = job.get(field)
+    job[field] = trim_log(f'{previous}；{message}' if previous else message, 1000)
+
+
+def _measurement_cancelled(job):
+    if job.get('status') in ('done', 'inconclusive', 'failed'):
+        _measurement_issue(job, 'delivery_error', '任务后处理被取消，报告交付可能不完整')
+    else:
+        job['status'] = 'cancelled'
+
+
+def _archive_measurement(s, jid, kind, output):
+    # Storage failures (including size limits) never decide the tool outcome.
+    try:
+        preserve_tool_output(s, jid, kind, output)
+    except Exception as exc:
+        _measurement_issue(JOBS[jid], 'artifact_error', f'原输出存档失败：{type(exc).__name__}')
+
+
+async def _measurement_message(job, bot, chat_id, text):
+    try:
+        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    except Exception as exc:
+        detail = type(exc).__name__ if job.get('kind') == 'gb5' else repr(exc)
+        _measurement_issue(job, 'delivery_error', f'消息发送失败：{detail}')
+
+
+async def _measurement_original(job, bot, chat_id, text):
+    try:
+        sent = await send_original_output(bot, chat_id, text, job=job)
+        if not sent and not job.get('delivery_error'):
+            job['delivery_error'] = '原报告未能完整发送'
+        return sent
+    except Exception as exc:
+        _measurement_issue(job, 'delivery_error', f'原报告发送失败：{type(exc).__name__}')
+        return False
+
+
+async def _measurement_image(bot, chat_id, s, jid, kind, suffix, label, render):
+    """One disposable local image; either storage or delivery can fail alone."""
+    job = JOBS[jid]
+    try:
+        with tempfile.TemporaryDirectory(prefix=f'guko-{kind}-') as td:
+            image = Path(td) / ('report' + suffix)
+            await render(image)
+            try:
+                saved = persist_result_file(s, kind, image, suffix, clear=False, jid=jid)
+                if not saved:
+                    raise OSError('empty artifact')
+                job.setdefault('media_paths', []).append(saved)
+                if kind == 'gb5':
+                    job['media_path'] = saved
+            except Exception as exc:
+                _measurement_issue(job, 'artifact_error', f'{label}图片存档失败：{type(exc).__name__}')
+            try:
+                await send_telegram_photo(bot, chat_id, image)
+            except Exception as exc:
+                _measurement_issue(job, 'delivery_error', f'{label}图片发送失败：{type(exc).__name__}')
+    except Exception as exc:
+        _measurement_issue(job, 'render_error', f'{label}图片生成失败：{type(exc).__name__}')
+
+
 async def run_tcpquality_task(bot, chat_id, s, jid, mode='v4'):
     key = (server_id(s), 'tcpq')
-
-    async def deliver_message(text, **kwargs):
-        try:
-            await bot.send_message(chat_id, text, **kwargs)
-            return True
-        except Exception as delivery_error:
-            JOBS[jid]['delivery_error'] = repr(delivery_error)
-            return False
-
-    async def deliver_long_plain(text):
-        try:
-            await send_long_text(bot, chat_id, text)
-            return True
-        except Exception as delivery_error:
-            JOBS[jid]['delivery_error'] = repr(delivery_error)
-            return False
-
+    job = JOBS[jid]
     try:
         config = tcpquality_mode(mode)
         if config['family'] == 'v6' and not server_has_ipv6(s):
@@ -3424,168 +4256,130 @@ async def run_tcpquality_task(bot, chat_id, s, jid, mode='v4'):
         label = config['label']
         source = await resolve_tool(jid, tool_sources.tcp_source)
         remote = tcpquality_remote_command(mode, source)
-        timeout = 7200 if mode == 'all' else 3600
         code, out = await run_subprocess(
-            ssh_args(s, remote, tty=False),
-            timeout=timeout,
+            ssh_args(s, remote, tty=False), timeout=7200 if mode == 'all' else 3600,
             env=ssh_env_for(s),
         )
-        preserve_tool_output(s, jid, 'tcpq', out)
-        report = tcpquality_url(out)
-        JOBS[jid].update({
-            'log': out,
-            'selected': label,
-            'target': mode,
-            'report_url': report,
-        })
-
+        job.update(exit_code=code, log=out, selected=label, target=mode, media_paths=[])
+        report = tcpquality_url(out) if config['report_required'] else None
+        job['report_url'] = report
+        _archive_measurement(s, jid, 'tcpq', out)
+        title = f"{safe(s.get('name'))} TCPQuality"
         if not config['report_required']:
-            clean_output = tcpquality_text_output(out)
-            if code != 0:
-                JOBS[jid]['status'] = 'failed'
-                await deliver_message(
-                    f"❌ {safe(s.get('name'))} TCPQuality {safe(label)}失败，"
-                    f"退出码 <code>{safe(code)}</code>。\n"
-                    f"<pre>{safe(trim_log(clean_output))}</pre>",
-                    parse_mode=ParseMode.HTML,
-                )
+            clean = tcpquality_text_output(out)
+            if code != 0 or not clean:
+                job['status'] = 'failed'
+                if not clean:
+                    job['extraction_error'] = '未收到回程线路文本'
+                await _measurement_message(job, bot, chat_id,
+                    f'❌ {title} {safe(label)}失败，退出码 <code>{code}</code>。\n'
+                    f'<pre>{safe(trim_log(clean or "未收到回程线路文本"))}</pre>')
                 return
-            JOBS[jid].update({'status': 'done', 'media_paths': []})
-            await deliver_message(
-                f"✅ {safe(s.get('name'))} TCPQuality 完成：{safe(label)}\n\n"
-                f"{script_command_html('tcpq', mode=mode, source=JOBS[jid].get('tool_source'))}",
-                parse_mode=ParseMode.HTML,
-            )
-            await send_original_output(bot, chat_id, clean_output or '脚本执行成功，但没有文本输出。', job=JOBS[jid])
+            job['status'] = 'done'
+            await _measurement_message(job, bot, chat_id,
+                f"✅ {title} 完成：{safe(label)}\n\n{script_command_html('tcpq', mode=mode, source=source)}")
+            await _measurement_original(job, bot, chat_id, clean)
             return
-
         if not report:
-            JOBS[jid].update(status='done' if code == 0 and out.strip() else 'failed', exit_code=code,
-                              extraction_error='未提取到既有官方报告URL；保留上游原始输出')
-            await deliver_message(f"TCPQuality 退出码 {code}；未提取到报告链接，以下为原始输出（不代表提取成功）。")
-            await send_original_output(bot, chat_id, out, job=JOBS[jid])
+            job.update(status='failed', extraction_error='未提取到官方报告URL，无法核实检测结果')
+            await _measurement_message(job, bot, chat_id,
+                f'⚠️ {title} 退出码 {code}；未提取到报告链接，无法核实检测结果。')
+            await _measurement_original(job, bot, chat_id, out)
             return
 
-        clear_result_files(s, 'tcpq')
-        media_paths = []
-        image_errors = []
-        safe_sid = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(server_id(s)))
-        with tempfile.TemporaryDirectory(prefix='guko-tcpq-') as td:
-            out_dir = Path(td)
-            for section in config['sections']:
-                image_url = f'{report}.png?section={section}'
-                png = out_dir / f'tcpq-{safe_sid}-{section}.png'
-                try:
-                    await fetch_tcpquality_png(image_url, png)
-                    saved = persist_result_file(s, 'tcpq', png, f'-{section}.png', clear=False)
-                    if saved:
-                        media_paths.append(saved)
-                    await send_telegram_photo(bot, chat_id, png)
-                except Exception as image_error:
-                    image_errors.append(f'{section}: {trim_log(str(image_error), 300)}')
-
-        JOBS[jid].update({
-            'status': 'done',
-            'media_paths': media_paths,
-        })
-        msg = (
-            f"✅ {safe(s.get('name'))} TCPQuality 完成：{safe(label)}\n\n"
-            f"{safe(report)}\n\n"
-            f"{script_command_html('tcpq', mode=mode, source=JOBS[jid].get('tool_source'))}"
-        )
-        if code != 0:
-            msg += f"\n\n⚠️ 脚本退出码为 <code>{safe(code)}</code>，但报告已经生成。"
-        if image_errors:
-            msg += f"\n\n部分报告图未生成：<code>{safe('；'.join(image_errors))}</code>"
-        await deliver_message(
-            msg,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-    except Exception as e:
-        job = JOBS[jid]
-        if job.get('status') != 'done':
-            job.update({'status': 'failed', 'target': mode})
-        job.setdefault('log', repr(e))
-        await deliver_message(
-            f"❌ {safe(s.get('name'))} TCPQuality 任务失败：<code>{safe(e)}</code>",
-            parse_mode=ParseMode.HTML,
-        )
+        # Keep upstream's partial, already-published reports on subtest errors.
+        # Timeout/signal/SSH disconnect is not a successful execution.
+        interrupted = not 0 <= code < 124
+        job['status'] = 'failed' if interrupted else 'done'
+        for section in config['sections']:
+            url = f'{report}.png?section={section}'
+            await _measurement_image(bot, chat_id, s, jid, 'tcpq', f'-{section}.png', section,
+                                     lambda png: fetch_tcpquality_png(url, png))
+        msg = (f'✅ {title} 完成：{safe(label)}' if code == 0 else
+               f'⚠️ {title} 退出码 {code}，仅保留已生成的报告：{safe(label)}')
+        msg += f"\n\n{safe(report)}\n\n{script_command_html('tcpq', mode=mode, source=source)}"
+        if job.get('render_error'):
+            msg += '\n\n部分报告图未生成：' + safe(job['render_error'])
+        if job.get('delivery_error'):
+            msg += '\n\n' + safe(job['delivery_error'])
+        await _measurement_message(job, bot, chat_id, msg)
+    except asyncio.CancelledError:
+        _measurement_cancelled(job)
+        raise
+    except Exception as exc:
+        if job.get('status') == 'done':
+            _measurement_issue(job, 'delivery_error', f'报告交付未完成：{type(exc).__name__}')
+        else:
+            job.update(status='failed', target=mode)
+            job.setdefault('log', repr(exc))
+            await _measurement_message(job, bot, chat_id,
+                f"❌ {safe(s.get('name'))} TCPQuality 任务失败：<code>{safe(exc)}</code>")
     finally:
         finish_job(jid, key)
 
 
 async def run_ip_quality_task(bot, chat_id, s, jid, ip_mode='4'):
     key = (server_id(s), 'ipq')
+    job = JOBS[jid]
     try:
         endpoint = ssh_endpoint(s)
         source = await resolve_tool(jid, tool_sources.script_source, 'ipq')
         remote = '(' + IPV6_PROBE_COMMAND + '); ' + ipquality_remote_command(ip_mode, source=source)
-        code, out, _first_url = await run_until_report(
+        # A prefix seen while reading is never a completion signal, even for -4.
+        code, out, _ = await run_until_report(
             ssh_args(s, remote, tty=False), timeout=1800 if ip_mode == '46' else 900,
-            env=ssh_env_for(s), wait_for_exit=ip_mode == '46',
+            env=ssh_env_for(s), wait_for_exit=True,
         )
-        preserve_tool_output(s, jid, 'ipq', out)
-        ipv6_status = update_ipv6_from_output(s, out, expected_endpoint=endpoint)
+        job.update(exit_code=code, log=out, ip_mode=nq_ip_mode_text(ip_mode), media_paths=[])
+        _archive_measurement(s, jid, 'ipq', out)
+        ipv6_status = None
+        try:
+            ipv6_status = update_ipv6_from_output(s, out, expected_endpoint=endpoint)
+        except Exception as exc:
+            _measurement_issue(job, 'artifact_error', f'IPv6 状态更新失败：{type(exc).__name__}')
         reports = ipquality_ansi_reports(out)
         if ip_mode == '4':
             reports = reports[:1]
-        # Upstream ends with a conditional IPv6 check; unavailable IPv6 exits 1.
-        completed = bool(reports) and code in (0, 1)
-        JOBS[jid].update({'status': 'done' if completed else 'failed', 'log': out,
-                          'ip_mode': nq_ip_mode_text(ip_mode), 'media_paths': []})
+        # The upstream conditional IPv6 check can itself exit 1. Require
+        # complete report evidence even on exit 0; never promote arbitrary text.
+        missing_v6 = ipv6_status is not None and not ipv6_status[0]
+        required = 2 if ip_mode == '46' and not missing_v6 else 1
+        if len(reports) < required:
+            job['extraction_error'] = f'仅核实 {len(reports)}/{required} 份完整 IP 质量报告'
+        completed = code in (0, 1) and len(reports) >= required
+        job['status'] = 'done' if completed else 'failed'
+        result = '完成' if completed else f'未完成（退出码 {code}）'
+        message = f"{'✅' if completed else '⚠️'} {safe(s.get('name'))} IP质量{result}（{safe(job['ip_mode'])}）\n"
         if not reports:
-            JOBS[jid].update(status='done' if code == 0 and out.strip() else 'failed', exit_code=code,
-                              extraction_error='报告边界/图片提取未识别；保留原输出')
-            await send_original_output(bot, chat_id, out, job=JOBS[jid])
-            links = all_report_urls(out, 'ip')
-            message = f"IP质量脚本退出码 {code}；未识别既有展示边界，已转发原始输出（非检测结论重建）。\n" + '\n'.join(safe(u) for u in links)
-        else:
-            errors = []
-            media_paths = JOBS[jid]['media_paths']
-            with tempfile.TemporaryDirectory(prefix='guko-ipq-') as td:
-                for index, (url, raw_report) in enumerate(reports, 1):
-                    png = Path(td) / f'report-{index}.png'
-                    try:
-                        await render_ansi_png(raw_report, png, kind='ip')
-                        saved = persist_result_file(s, 'ipq', png, f'-{index}.png', clear=not media_paths)
-                        if saved:
-                            media_paths.append(saved)
-                    except Exception as e:
-                        errors.append(f'第 {index} 份转 PNG 失败：{e}')
-                        continue
-                    try:
-                        await send_telegram_photo(bot, chat_id, png)
-                    except Exception as e:
-                        errors.append(f'第 {index} 份图片发送失败：{e}')
-            state = '✅' if completed else '⚠️'
-            result = '完成' if completed else f'未完成（退出码 {code}，保留已生成报告）'
-            message = f"{state} {safe(s.get('name'))} IP质量{result}（{safe(nq_ip_mode_text(ip_mode))}）\n"
-            message += '\n'.join(safe(url) if url else f'第 {index} 份报告：上游未提供公开链接，已保留终端报告。'
-                                 for index, (url, _raw) in enumerate(reports, 1))
-            if ip_mode == '46' and len(reports) == 1 and not (ipv6_status is not None and not ipv6_status[0]):
-                message += '\n\n双栈模式仅收到一份报告，另一协议可能不可用或未生成。'
-            message += f"\n\n{script_command_html('ipq', ip_mode=ip_mode, source=JOBS[jid].get('tool_source'))}"
-            if errors:
-                message += '\n\n' + safe(trim_log('；'.join(errors), 800))
-                JOBS[jid]['render_error'] = '；'.join(errors)
-                await send_original_output(bot, chat_id, out, job=JOBS[jid])
-        if ipv6_status is not None and not ipv6_status[0]:
+            message += '未识别到完整报告，无法核实检测结果。'
+        for index, (url, raw_report) in enumerate(reports, 1):
+            await _measurement_image(bot, chat_id, s, jid, 'ipq', f'-{index}.png', f'第 {index} 份',
+                                     lambda png: render_ansi_png(raw_report, png, kind='ip'))
+            message += (safe(url) if url else f'第 {index} 份报告：上游未提供公开链接。') + '\n'
+        if len(reports) == 1 and required == 2:
+            message += '\n双栈模式仅收到一份完整报告，另一协议未核实。'
+        if reports:
+            message += f"\n\n{script_command_html('ipq', ip_mode=ip_mode, source=source)}"
+        if job.get('render_error') or job.get('delivery_error') or job.get('extraction_error'):
+            for field in ('render_error', 'delivery_error'):
+                if job.get(field):
+                    message += '\n' + safe(job[field])
+            if out.strip() and not await _measurement_original(job, bot, chat_id, out):
+                message += '\n原始输出未能完整发送。'
+        if missing_v6:
             message += '\n\n⚠️ 没有可用 IPv6，已更新服务器 IP 状态；本次仅测试 IPv4。'
-        try:
-            await bot.send_message(chat_id, message, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        except Exception as e:
-            JOBS[jid]['delivery_error'] = str(e)
-    except Exception as e:
-        if JOBS[jid].get('status') == 'done':
-            JOBS[jid]['delivery_error'] = repr(e)
+        await _measurement_message(job, bot, chat_id, message)
+    except asyncio.CancelledError:
+        _measurement_cancelled(job)
+        raise
+    except Exception as exc:
+        if job.get('status') == 'done':
+            _measurement_issue(job, 'delivery_error', f'报告交付未完成：{type(exc).__name__}')
         else:
-            JOBS[jid].update(status='failed')
-            JOBS[jid].setdefault('log', repr(e))
-        try:
-            await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} IP质量任务失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
-        except Exception as delivery_error:
-            JOBS[jid]['delivery_error'] = str(delivery_error)
+            job.update(status='failed')
+            job.setdefault('log', repr(exc))
+            await _measurement_message(job, bot, chat_id,
+                f"❌ {safe(s.get('name'))} IP质量任务失败：<code>{safe(exc)}</code>")
     finally:
         finish_job(jid, key)
 
@@ -3687,17 +4481,17 @@ done || true"""
 
 
 def canonical_geekbench5_url(text):
-    match = re.search(r'https://browser\.geekbench\.com/v5/cpu/(\d+)', str(text or ''), re.I)
+    match = re.search(r'https://browser\.geekbench\.com/v5/cpu/([0-9]+)(?=$|[\s/?#<>])', str(text or ''), re.I)
     return f'https://browser.geekbench.com/v5/cpu/{match.group(1)}' if match else None
 
 
 def sanitize_geekbench5_output(text):
-    return re.sub(
-        r'(https://browser\.geekbench\.com/v5/cpu/\d+)/claim\?key=[^\s<>"\']+',
-        r'\1',
-        str(text or ''),
-        flags=re.I,
-    )
+    # Remove terminal hyperlink targets and embedded styling before matching.
+    # Keep the public result ID only, regardless of query ordering or key case.
+    clean = strip_osc(strip_ansi(str(text or '')))
+    clean = re.sub(r'(https?://browser\.geekbench\.com/v5/cpu/[0-9]+)(?:/claim\b|[?#])\S*',
+                   r'\1', clean, flags=re.I)
+    return re.sub(r'(?i)(?:/claim\?|[?&](?:claim|key)=)\S*', '', clean)
 
 
 def parse_geekbench5_scores(text):
@@ -3812,82 +4606,183 @@ def gb5_result_image(s, scores, out_png):
     image.save(out_png, quality=95)
     return out_png
 
-def gb5_remote_command(source):
+
+GB5_CLEANUP_OK = '__GUKO_GB5_CLEANED__'
+GB5_CLEANUP_FAILED = '__GUKO_GB5_RETAINED__'
+GB5_OOM_NOTICE = '系统 OOM 计数在测试期间增加，无法据此确认 Geekbench 被终止。'
+
+
+def _gb5_bundle(token):
+    if not re.fullmatch('[0-9a-f]{32}', token):
+        raise ValueError('无效的 GB5 任务目录标识')
+    return '/root/guko-gb5.' + token
+
+
+# Only an exact path in this task's newly created private directory may be
+# disabled. Unreadable/malformed tables are not evidence that swap is inactive.
+_GB5_SWAP_STATE = r'''
+swap_state() {
+    LC_ALL=C awk -v target="$swapfile" '
+        NR == 1 { header = ($1 == "Filename" && $2 == "Type"); next }
+        NF < 5 { invalid = 1 }
+        $1 == target { active = 1 }
+        END { if (!header || invalid) exit 1; print active ? "active" : "inactive" }
+    ' /proc/swaps
+}
+'''
+
+_GB5_CLEANUP = r'''
+remove_bundle() {
+    if [ -n "$swapfile" ]; then
+        state=$(swap_state) || return 1
+        if [ "$state" = active ]; then
+            [ "$swap_owned" = 1 ] && [ -f "$swapfile" ] && [ ! -L "$swapfile" ] || return 1
+            timeout -k 5 45 swapoff "$swapfile" || return 1
+            state=$(swap_state) || return 1
+        fi
+        [ "$state" = inactive ] || return 1
+    fi
+    rm -rf -- "$bundle"
+}
+cleanup() {
+    status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if remove_bundle; then
+        printf '\n%s\n' __CLEANED__
+    else
+        printf '\n%s %s\n' __RETAINED__ "$bundle/geekbench5.swap"
+    fi
+    exit "$status"
+}
+'''.replace('__CLEANED__', GB5_CLEANUP_OK).replace('__RETAINED__', GB5_CLEANUP_FAILED)
+
+
+def gb5_remote_command(source, *, token=None):
     version = source['version']
     if not re.fullmatch(r'5\.[0-9]+\.[0-9]+', version):
         raise tool_sources.SourceError('不是可确认的Geekbench 5正式包，已停止。')
+    bundle = _gb5_bundle(token if token is not None else os.urandom(16).hex())
     return (
-        "set -e; export TERM=xterm-256color; cd /root; "
+        'set -e; umask 077; export TERM=xterm-256color; cd /root; '
         'case "$(uname -m)" in x86_64|amd64) :;; *) echo "GUKO: GB5 unsupported architecture"; exit 65;; esac; '
-        'bundle=$(mktemp -d /root/guko-gb5.XXXXXXXX); swapfile=; '
-        'cleanup(){ if [ -n "$swapfile" ]; then swapoff "$swapfile" 2>/dev/null || true; rm -f "$swapfile"; fi; rm -rf "$bundle"; }; '
-        "trap cleanup EXIT; trap 'exit 130' HUP INT TERM; "
+        + 'bundle=' + shlex.quote(bundle) + '; swapfile=; swap_owned=0; '
+        + _GB5_SWAP_STATE + _GB5_CLEANUP
+        + 'mkdir -m 700 -- "$bundle"; trap cleanup EXIT; trap \'exit 130\' HUP INT TERM; '
         + tool_sources.shell_download(source, '"$bundle/package.tar.gz"')
-        + 'tar -xzf "$bundle/package.tar.gz" -C "$bundle"; '
-        + 'd="$bundle/Geekbench-' + version + '-Linux"; '
+        + 'mkdir "$bundle/bench"; tar -xzf "$bundle/package.tar.gz" -C "$bundle/bench"; '
+        + 'd="$bundle/bench/Geekbench-' + version + '-Linux"; '
         + '[ -x "$d/geekbench5" ] || exit 65; '
         + "mem_available_kb=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo); "
         "swap_free_kb=$(awk '/SwapFree:/ {print $2}' /proc/meminfo); "
         "memory_headroom_kb=$((${mem_available_kb:-0} + ${swap_free_kb:-0})); "
-        'if [ $memory_headroom_kb -lt 1500000 ]; then swapfile="$bundle/geekbench5.swap"; '
+        'if [ $memory_headroom_kb -lt 1500000 ]; then '
+        'command -v timeout >/dev/null && command -v swapoff >/dev/null || exit 65; '
+        'swapfile="$bundle/geekbench5.swap"; '
+        '[ ! -e "$swapfile" ] && [ ! -L "$swapfile" ] && [ "$(swap_state)" = inactive ] || exit 65; '
         '(fallocate -l 2G "$swapfile" 2>/dev/null || dd if=/dev/zero of="$swapfile" bs=1M count=2048 status=none); '
-        'chmod 600 "$swapfile"; mkswap "$swapfile" >/dev/null; swapon "$swapfile"; fi; '
-        + "oom_before=$(awk '$1 == \"oom_kill\" {print $2}' /proc/vmstat); "
-        + 'set +e; "$d/geekbench5" --upload 2>&1; rc=$?; set -e; '
-        + "oom_after=$(awk '$1 == \"oom_kill\" {print $2}' /proc/vmstat); "
-        + 'if [ ${oom_after:-0} -gt ${oom_before:-0} ]; then echo ' + shlex.quote(GB5_OOM_MARKER) + '; fi; exit $rc'
+        'chmod 600 "$swapfile"; mkswap "$swapfile" >/dev/null; swap_owned=1; swapon "$swapfile"; fi; '
+        + "oom_before=$(awk '$1 == \"oom_kill\" {print $2}' /proc/vmstat 2>/dev/null || :); "
+        + 'set +e; "$d/geekbench5" --upload 2>&1; rc=$?; '
+        + "oom_after=$(awk '$1 == \"oom_kill\" {print $2}' /proc/vmstat 2>/dev/null || :); "
+        + 'if [ -n "$oom_before" ] && [ -n "$oom_after" ] && [ "$oom_after" -gt "$oom_before" ]; '
+        + 'then echo ' + shlex.quote(GB5_OOM_MARKER) + '; fi; exit $rc'
     )
+
+
+async def _gb5_verify_cleanup(job, args, env, token):
+    # Lost trap receipt: re-use the exact endpoint, never replay the benchmark,
+    # remove files or disable swap from a second (potentially racing) session.
+    bundle = _gb5_bundle(token)
+    check = (_GB5_SWAP_STATE + 'bundle=' + shlex.quote(bundle) + '; swapfile="$bundle/geekbench5.swap"; '
+             '[ "$(swap_state)" = inactive ] && [ ! -e "$bundle" ] && [ ! -L "$bundle" ] '
+             '&& echo ' + GB5_CLEANUP_OK + ' || exit 66')
+    job['cleanup_error'] = f'GB5 临时目录或 swap 未确认清理，请人工核实：{bundle}/geekbench5.swap'
+    try:
+        code, out = await run_subprocess([*args[:-1], check], timeout=20, env=env)
+        if code == 0 and GB5_CLEANUP_OK in out.splitlines():
+            job.pop('cleanup_error', None)
+    except Exception:
+        pass  # An unreachable check is unknown, not proof of cleanup.
 
 
 async def run_gb5_task(bot, chat_id, s, jid):
     key = (server_id(s), 'gb5')
+    job = JOBS[jid]
     try:
         source = await resolve_tool(jid, tool_sources.gb5_source)
-        remote = gb5_remote_command(source)
-        code, out = await run_subprocess(ssh_args(s, remote, tty=False), timeout=3600, env=ssh_env_for(s))
-        preserve_tool_output(s, jid, 'gb5', out)
-        oom_killed = GB5_OOM_MARKER in out
-        out = sanitize_geekbench5_output(
-            out.replace(GB5_OOM_MARKER, 'GUKO：系统内存不足，Geekbench 被 OOM Killer 终止。')
-        )
+        token = os.urandom(16).hex()
+        remote = gb5_remote_command(source, token=token)
+        args, env = ssh_args(s, remote, tty=False), ssh_env_for(s)
+        try:
+            code, out = await run_subprocess(args, timeout=3600, env=env)
+        except (Exception, asyncio.CancelledError):
+            await _gb5_verify_cleanup(job, args, env, token)
+            raise
+        # This is the only copy ever passed into the job, storage, parser or TG.
+        out = sanitize_geekbench5_output(out)
+        oom = GB5_OOM_MARKER in out
+        out = out.replace(GB5_OOM_MARKER, GB5_OOM_NOTICE)
+        cleaned = out.endswith('\n' + GB5_CLEANUP_OK + '\n')
+        if cleaned:
+            out = out.removesuffix('\n' + GB5_CLEANUP_OK + '\n')
+        retained = GB5_CLEANUP_FAILED in out
+        if retained:
+            job['cleanup_error'] = f'GB5 清理失败，已保留任务目录，请人工核实：{_gb5_bundle(token)}/geekbench5.swap'
         scores = parse_geekbench5_scores(out)
-        gb_urls = [canonical_geekbench5_url(u) for u in extract_urls(out)]
-        gb_urls = [u for u in gb_urls if u]
-        if gb_urls:
-            scores['url'] = gb_urls[-1]
-        if scores.get('url') and not (scores.get('single') and scores.get('multi')):
+        urls = [url for u in extract_urls(out) if (url := canonical_geekbench5_url(u))]
+        if urls:
+            scores['url'] = urls[-1]
+        completed = code == 0 and bool(scores.get('url'))
+        job.update(status='done' if completed else 'failed', exit_code=code, log=out,
+                   media_paths=[], report_url=scores.get('url'))
+        if not scores.get('url'):
+            job['extraction_error'] = '未提取到 Geekbench 5 官方结果链接'
+        _archive_measurement(s, jid, 'gb5', out)
+        if not retained and not cleaned:
+            await _gb5_verify_cleanup(job, args, env, token)
+        title = f"{safe(s.get('name'))} GB5"
+        notice = '\n⚠️ ' + GB5_OOM_NOTICE if oom else ''
+        if job.get('cleanup_error'):
+            notice += '\n⚠️ ' + safe(job['cleanup_error'])
+        if not completed:
+            reason = '未拿到结果链接' if not scores.get('url') else '任务未完整结束'
+            await _measurement_message(job, bot, chat_id,
+                f'❌ {title} {reason}（退出码 {code}）{notice}\n<pre>{safe(trim_log(out, 2600))}</pre>')
+            return
+        if not (scores.get('single') and scores.get('multi')):
             try:
                 scores.update(await asyncio.to_thread(fetch_geekbench5_csv_scores, scores['url']))
-            except Exception:
-                pass
-        JOBS[jid].update({'status': 'done' if code == 0 and scores.get('url') else 'failed', 'log': out})
-        if code != 0 or not scores.get('url'):
-            reason = '内存不足，Geekbench 被系统 OOM Killer 终止。' if oom_killed else '没拿到结果链接。'
-            await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} GB5 {reason}\n<pre>{safe(trim_log(out))}</pre>", parse_mode=ParseMode.HTML)
-            return
+            except Exception as exc:
+                job['extraction_error'] = f'可选评分提取失败：{type(exc).__name__}'
         if scores.get('single') and scores.get('multi'):
-            try:
-                img = gb5_result_image(s, scores, RESULTS_DIR / str(server_id(s)) / 'gb5' / 'latest.jpg')
-                JOBS[jid].update({'media_path': str(img)})
-                await send_telegram_photo(bot, chat_id, img)
-            except Exception:
-                JOBS[jid]['render_error'] = '可选评分图未交付；原报告URL/输出保留'
-                await send_original_output(bot, chat_id, out, job=JOBS[jid])
-        await bot.send_message(chat_id, f"✅ {safe(s.get('name'))} GB5 完成\n{safe(scores['url'])}", parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    except Exception as e:
-        if JOBS[jid].get('status') == 'done':
-            JOBS[jid]['delivery_error'] = repr(e)
+            async def render(path):
+                gb5_result_image(s, scores, path)
+            await _measurement_image(bot, chat_id, s, jid, 'gb5', '.jpg', 'GB5 评分', render)
+            if job.get('render_error') or job.get('delivery_error'):
+                await _measurement_original(job, bot, chat_id, out)
+        await _measurement_message(job, bot, chat_id, f"✅ {title} 完成\n{safe(scores['url'])}{notice}")
+    except asyncio.CancelledError:
+        _measurement_cancelled(job)
+        raise
+    except Exception as exc:
+        # Transport exceptions may include unfiltered remote output. Only echo
+        # fixed source diagnostics, never arbitrary exception payloads.
+        detail = str(exc) if isinstance(exc, tool_sources.SourceError) else type(exc).__name__
+        if job.get('status') == 'done':
+            _measurement_issue(job, 'delivery_error', f'交付失败：{detail}')
         else:
-            JOBS[jid].update(status='failed')
-            JOBS[jid].setdefault('log', repr(e))
-        await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} GB5任务失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
+            job.update(status='failed')
+            job.setdefault('log', detail)
+            warning = job.get('cleanup_error', '')
+            await _measurement_message(job, bot, chat_id,
+                f"❌ {safe(s.get('name'))} GB5任务失败：<code>{safe(detail)}</code>\n{safe(warning)}")
     finally:
+        # Preserve the manual review path even on cancellation and in legacy
+        # history readers which only retain the log tail for non-stream tasks.
+        if job.get('cleanup_error'):
+            job['log'] = (job.get('log') or '') + '\n' + job['cleanup_error']
         finish_job(jid, key)
-
-
-
-
-
 
 
 def load_font(candidates, size):
@@ -3985,7 +4880,33 @@ def draw_terminal_spans(draw, x0, y, spans, *, cell_w, ascii_font, ascii_bold, c
             draw.text((x0 + col * cell_w, y), ch, fill=color, font=font)
             col += w
 
-def render_nexttrace_image(s, target, out, code, out_png):
+NEXTTRACE_MAX_COLS = 150
+NEXTTRACE_PAGE_ROWS = 100
+NEXTTRACE_MAX_PAGES = 5
+
+
+def wrap_terminal_spans(spans, cols):
+    """Split styled spans into rows of at most cols terminal cells, losing nothing."""
+    rows, row, used = [], [], 0
+    for text, color, bold in spans:
+        part = ''
+        for ch in text:
+            width = terminal_char_width(ch)
+            if used + width > cols:
+                if part:
+                    row.append((part, color, bold))
+                rows.append(row)
+                row, used, part = [], 0, ''
+            part += ch
+            used += width
+        if part:
+            row.append((part, color, bold))
+    rows.append(row)
+    return rows
+
+
+def render_nexttrace_images(out, code, out_dir):
+    """Draw the whole output as one or more pages. Blocking: call in a thread."""
     raw = (out or '').replace('\r\n', '\n').replace('\r', '\n')
     raw = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', lambda m: m.group(0) if m.group(0).endswith('m') else '', raw)
     lines = []
@@ -4021,9 +4942,16 @@ def render_nexttrace_image(s, target, out, code, out_png):
     d0 = ImageDraw.Draw(dummy)
     char_w = max(13, int(d0.textlength('M', font=mono_font)))
     line_h = 34
-    max_cols = min(150, max(78, max((terminal_text_width(x) for x in lines), default=78)))
-    W = max(1180, min(2100, 112 + max_cols * char_w))
-    H = 150 + max(1, len(lines)) * line_h + 42
+    max_cols = min(NEXTTRACE_MAX_COLS, max(78, max(terminal_text_width(x) for x in lines)))
+    W = max(1180, 2 * 68 + max_cols * char_w)
+    rows = []
+    for line in lines:
+        plain = strip_ansi(line)
+        header = plain.startswith('traceroute to') or 'hops max' in plain
+        rows.extend((spans, header) for spans in wrap_terminal_spans(ansi_to_spans(line), max_cols))
+        if len(rows) > NEXTTRACE_PAGE_ROWS * NEXTTRACE_MAX_PAGES:
+            raise ValueError('NextTrace 输出超过绘图上限')
+    pages = [rows[i:i + NEXTTRACE_PAGE_ROWS] for i in range(0, len(rows), NEXTTRACE_PAGE_ROWS)]
 
     bg = (248, 250, 252)
     panel = (255, 255, 255)
@@ -4034,43 +4962,44 @@ def render_nexttrace_image(s, target, out, code, out_png):
     warn = (202, 138, 4)
     err = (220, 38, 38)
 
-    im = Image.new('RGB', (W, H), bg)
-    d = ImageDraw.Draw(im)
-    d.rounded_rectangle((28, 24, W - 28, H - 28), radius=24, fill=panel, outline=border, width=2)
-    d.rounded_rectangle((48, 44, W - 48, 118), radius=18, fill=(241, 245, 249), outline=(203, 213, 225), width=1)
-    title = 'NextTrace'
-    title_box = d.textbbox((0, 0), title, font=title_font)
-    title_h = title_box[3] - title_box[1]
-    title_y = 44 + (118 - 44 - title_h) / 2 - title_box[1]
-    d.text((72, title_y), title, fill=accent, font=title_font)
-    source_name = source_repo('nexttrace')
-    source_w = d.textlength(source_name, font=mono_font)
-    d.text((W - 72 - source_w, 72), source_name, fill=muted, font=mono_font)
-    if code != 0:
-        d.text((W - 260, 96), f'退出码 {code}', fill=warn, font=mono_font)
-    d.line((54, 126, W - 54, 126), fill=border, width=1)
+    paths = []
+    for number, page in enumerate(pages, 1):
+        H = 150 + len(page) * line_h + 42
+        im = Image.new('RGB', (W, H), bg)
+        d = ImageDraw.Draw(im)
+        d.rounded_rectangle((28, 24, W - 28, H - 28), radius=24, fill=panel, outline=border, width=2)
+        d.rounded_rectangle((48, 44, W - 48, 118), radius=18, fill=(241, 245, 249), outline=(203, 213, 225), width=1)
+        title = 'NextTrace' if len(pages) == 1 else f'NextTrace {number}/{len(pages)}'
+        title_box = d.textbbox((0, 0), title, font=title_font)
+        title_h = title_box[3] - title_box[1]
+        title_y = 44 + (118 - 44 - title_h) / 2 - title_box[1]
+        d.text((72, title_y), title, fill=accent, font=title_font)
+        source_name = source_repo('nexttrace')
+        source_w = d.textlength(source_name, font=mono_font)
+        d.text((W - 72 - source_w, 72), source_name, fill=muted, font=mono_font)
+        if code != 0:
+            d.text((W - 260, 96), f'退出码 {code}', fill=warn, font=cjk_font)
+        d.line((54, 126, W - 54, 126), fill=border, width=1)
 
-    y = 148
-    x0 = 68
-    for line in lines:
-        x = x0
-        plain = strip_ansi(line)
-        if plain.startswith('traceroute to') or 'hops max' in plain:
-            d.rounded_rectangle((54, y - 4, W - 54, y + line_h - 2), radius=8, fill=(248, 250, 252), outline=(226, 232, 240), width=1)
-        draw_terminal_spans(
-            d, x0, y, ansi_to_spans(line),
-            cell_w=char_w,
-            ascii_font=mono_font,
-            ascii_bold=mono_bold,
-            cjk_font=cjk_font,
-            cjk_bold=cjk_bold,
-        )
-        y += line_h
+        y = 148
+        for spans, header in page:
+            if header:
+                d.rounded_rectangle((54, y - 4, W - 54, y + line_h - 2), radius=8, fill=(248, 250, 252), outline=(226, 232, 240), width=1)
+            draw_terminal_spans(
+                d, 68, y, spans,
+                cell_w=char_w,
+                ascii_font=mono_font,
+                ascii_bold=mono_bold,
+                cjk_font=cjk_font,
+                cjk_bold=cjk_bold,
+            )
+            y += line_h
+        # out_dir is owned by the task. Do not recreate it if the task was cancelled.
+        path = Path(out_dir) / f'nexttrace-{number}.jpg'
+        im.save(path, quality=95)
+        paths.append(path)
+    return paths
 
-    out_png = Path(out_png)
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    im.save(out_png, quality=95)
-    return out_png
 
 def nexttrace_prompt_text(s):
     return (
@@ -4103,51 +5032,87 @@ def format_nexttrace_output(s, target, out, code):
     return title + '\n\n<pre>' + safe(body) + '</pre>'
 
 
+async def execute_nexttrace(s, jid, target):
+    # stderr may carry SSH notices; on success only stdout names the architecture.
+    arch_code, arch = await run_subprocess(
+        ssh_args(s, 'LC_ALL=C uname -m', tty=False), timeout=20, env=ssh_env_for(s), stdout_only_codes=(0,))
+    if arch_code != 0 or not arch.strip():
+        raise tool_sources.SourceError('NextTrace架构读取失败，已停止。')
+    source = await resolve_tool(jid, tool_sources.nexttrace_source, arch.strip().splitlines()[-1].strip())
+    # The quoted command is interpreted only after an owned directory exists.
+    trace_cmd = '"$bundle/nexttrace" ' + shlex.quote(str(target))
+    remote = (
+        "set -eu; umask 077; export TERM=xterm-256color COLORTERM=truecolor CLICOLOR_FORCE=1 FORCE_COLOR=1; "
+        'command -v script >/dev/null 2>&1 || exit 127; '
+        'bundle=$(mktemp -d /tmp/guko-nexttrace.XXXXXXXX); export bundle; child=; '
+        'cleanup(){ if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi; rm -rf "$bundle"; }; '
+        "trap cleanup EXIT; trap 'exit 130' HUP INT TERM; "
+        + tool_sources.shell_download(source['binary'], '"$bundle/nexttrace"')
+        # Bounded remotely too: losing SSH must not leave the trace or its files behind.
+        + 'chmod 700 "$bundle/nexttrace"; limit=; '
+        + 'if command -v timeout >/dev/null 2>&1; then limit="timeout 270"; fi; '
+        + '$limit script -qfec ' + shlex.quote(trace_cmd) + ' /dev/null 2>&1 & child=$!; '
+        + 'set +e; wait "$child"; rc=$?; child=; exit "$rc"'
+    )
+    return await run_subprocess(ssh_args(s, remote, tty=False), timeout=300, env=ssh_env_for(s))
+
+
+async def deliver_nexttrace(bot, chat_id, s, jid, target, out, code):
+    job = JOBS[jid]
+    delivered = False
+    with tempfile.TemporaryDirectory(prefix='guko-nexttrace-', ignore_cleanup_errors=True) as td:
+        images = []
+        if strip_ansi(out).strip():
+            try:
+                images = await asyncio.to_thread(render_nexttrace_images, out, code, td)
+            except Exception as exc:
+                job['render_error'] = trim_log(str(exc) or type(exc).__name__, 300)
+        saved = []
+        for number, image in enumerate(images, 1):
+            suffix = '.jpg' if len(images) == 1 else f'-{number}.jpg'
+            path = archive_chart(s, 'nexttrace', jid, image, suffix, clear=number == 1)
+            if path:
+                saved.append(path)
+        if saved:
+            job.update(media_path=saved[0], media_paths=saved)
+        try:
+            for image in images:
+                await send_telegram_photo(bot, chat_id, image)
+            delivered = bool(images)
+        except Exception as exc:
+            job['delivery_error'] = f'图片发送失败：{type(exc).__name__}'
+    if delivered:
+        await notify_chart(bot, chat_id, jid, script_command_text('nexttrace', target=target, source=job.get('tool_source')))
+        if code != 0:
+            await notify_chart(bot, chat_id, jid, '提示：NextTrace 退出码不为 0，图片是已抓到的部分结果。')
+        return
+    await notify_chart(bot, chat_id, jid, format_nexttrace_output(s, target, out, code), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    plain = strip_ansi(out).strip()
+    if len(plain) > 3200:  # the message above only holds the tail
+        try:
+            await bot.send_document(chat_id, document=plain.encode('utf-8'), filename='nexttrace.txt')
+        except Exception as exc:
+            job.setdefault('delivery_error', f'完整输出发送失败：{type(exc).__name__}')
+
+
 async def run_nexttrace_task(bot, chat_id, s, jid, target='1.1.1.1'):
     key = (server_id(s), 'nexttrace')
     try:
-        arch_code, arch = await run_subprocess(ssh_args(s, 'LC_ALL=C uname -m', tty=False), timeout=20, env=ssh_env_for(s))
-        if arch_code != 0:
-            raise tool_sources.SourceError('NextTrace架构读取失败，已停止。')
-        source = await resolve_tool(jid, tool_sources.nexttrace_source, arch.strip())
-        # The quoted command is interpreted only after an owned directory exists.
-        trace_cmd = '"$bundle/nexttrace" ' + shlex.quote(str(target))
-        remote = (
-            "set -eu; umask 077; export TERM=xterm-256color COLORTERM=truecolor CLICOLOR_FORCE=1 FORCE_COLOR=1; "
-            'command -v script >/dev/null 2>&1 || exit 127; '
-            'bundle=$(mktemp -d /tmp/guko-nexttrace.XXXXXXXX); export bundle; child=; '
-            'cleanup(){ if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi; rm -rf "$bundle"; }; '
-            "trap cleanup EXIT; trap 'exit 130' HUP INT TERM; "
-            + tool_sources.shell_download(source['binary'], '"$bundle/nexttrace"')
-            + 'chmod 700 "$bundle/nexttrace"; script -qfec ' + shlex.quote(trace_cmd) + ' /dev/null 2>&1 & child=$!; '
-            + 'set +e; wait "$child"; rc=$?; child=; exit "$rc"'
-        )
-        code, out = await run_subprocess(ssh_args(s, remote, tty=False), timeout=300, env=ssh_env_for(s))
-        preserve_tool_output(s, jid, 'nexttrace', out)
-        JOBS[jid].update({'status': 'done' if code == 0 else 'failed', 'log': out, 'target': target})
-        out_dir = Path('/tmp/guko-results')
-        out_dir.mkdir(parents=True, exist_ok=True)
-        png = out_dir / f"nexttrace-{server_id(s)}-{safe_target(target)}-{int(time.time())}.jpg"
         try:
-            img = render_nexttrace_image(s, target, out, code, png)
+            # A domain is resolved by NextTrace on the traced server, not here.
+            target = guko_chart_target.parse_chart_target(target)
+            code, out = await execute_nexttrace(s, jid, target)
+        except Exception as e:
+            JOBS[jid].update({'status': 'failed', 'log': repr(e)})
+            await notify_chart(bot, chat_id, jid, f"❌ {safe(s.get('name'))} NextTrace 失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
+            return
+        done = code == 0 and bool(strip_ansi(out).strip())
+        JOBS[jid].update({'status': 'done' if done else 'failed', 'log': out, 'target': target, 'exit_code': code})
+        try:
+            preserve_tool_output(s, jid, 'nexttrace', out)
         except Exception:
-            img = None
-        if img:
-            saved = persist_result_file(s, 'nexttrace', img, '.jpg')
-            JOBS[jid].update({'media_path': saved})
-            await send_telegram_photo(bot, chat_id, img)
-            await bot.send_message(chat_id, script_command_text('nexttrace', target=target, source=JOBS[jid].get('tool_source')))
-            if code != 0:
-                await bot.send_message(chat_id, '提示：NextTrace 退出码不为 0，图片是已抓到的部分结果。')
-        else:
-            await bot.send_message(chat_id, format_nexttrace_output(s, target, out, code), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    except Exception as e:
-        if JOBS[jid].get('status') == 'done':
-            JOBS[jid]['delivery_error'] = repr(e)
-        else:
-            JOBS[jid].update(status='failed')
-            JOBS[jid].setdefault('log', repr(e))
-        await bot.send_message(chat_id, f"❌ {safe(s.get('name'))} NextTrace 失败：<code>{safe(e)}</code>", parse_mode=ParseMode.HTML)
+            JOBS[jid]['artifact_error'] = '原始输出存档失败；检测执行状态未被替换'
+        await deliver_nexttrace(bot, chat_id, s, jid, target, out, code)
     finally:
         finish_job(jid, key)
 
@@ -4160,11 +5125,9 @@ async def run_stream_task(bot, chat_id, s, jid):
     if mode not in ('4', '6', 'auto'):
         mode = '4'
     token = hashlib.sha256(str(jid).encode()).hexdigest()[:24]
-    root = kind_result_dir(s, 'stream-unified') / token
     job = JOBS[jid]
     job.update(region=label, selected='upstream original report', ip_mode=mode, proto='Whole-report address family requested: ' + mode,
                report_format='guko-unified-v1', json_path=None)
-    terminal = None
     try:
         job['tool_source'] = {}
         code, raw, stderr, cleanup_error = await stream_unified.remote_run(
@@ -4172,12 +5135,20 @@ async def run_stream_task(bot, chat_id, s, jid):
         job.update(exit_code=code, stderr=stderr, log_tail=trim_log(strip_ansi(raw), 3500))
         if cleanup_error:
             job['cleanup_error'] = cleanup_error
-        try:
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            (root / 'transport-output.txt').write_text(raw, encoding='utf-8')
-            (root / 'stderr.txt').write_text(stderr, encoding='utf-8')
-        except Exception as exc:
-            job['artifact_error'] = repr(exc)
+
+        def archive_text(filename, contents, field=None):
+            try:
+                root = kind_result_dir(s, 'stream-unified') / token
+                root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path = root / filename
+                path.write_text(contents, encoding='utf-8')
+                if field:
+                    job[field] = str(path)
+            except Exception as exc:
+                _measurement_issue(job, 'artifact_error', f'{filename} 存档失败：{type(exc).__name__}')
+
+        archive_text('transport-output.txt', raw)
+        archive_text('stderr.txt', stderr)
         report, terminal, inconclusive = stream_unified.validate_output(raw, code, family=mode)
         # Selection is untrusted raw upstream metadata, never reconstructed or
         # used as proof of counts, countries, verdicts or rendering semantics.
@@ -4185,14 +5156,11 @@ async def run_stream_task(bot, chat_id, s, jid):
             job['selection'] = report['selection']
         job.update(status='inconclusive' if inconclusive else 'done',
                    log=terminal, log_tail=trim_log(strip_ansi(terminal), 3500))
+        archive_text('report.txt', terminal, 'raw_path')
         try:
-            root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            raw_path, json_path = root / 'report.txt', root / 'report.json'
-            raw_path.write_text(terminal, encoding='utf-8')
-            json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-            job.update(raw_path=str(raw_path), json_path=str(json_path))
-        except Exception as exc:
-            job['artifact_error'] = repr(exc)
+            archive_text('report.json', json.dumps(report, ensure_ascii=False, allow_nan=False), 'json_path')
+        except (TypeError, ValueError, RecursionError) as exc:
+            _measurement_issue(job, 'artifact_error', f'JSON 序列化失败：{type(exc).__name__}')
         delivered = False
         try:
             with tempfile.TemporaryDirectory(prefix='guko-stream-unified-') as tmp:
@@ -4200,13 +5168,13 @@ async def run_stream_task(bot, chat_id, s, jid):
                 await render_ansi_png(terminal, rendered, kind='stream')
                 image = rendered
                 try:
+                    root = kind_result_dir(s, 'stream-unified') / token
                     root.mkdir(parents=True, exist_ok=True, mode=0o700)
                     saved = root / 'report.png'
                     shutil.copy2(rendered, saved)
                     job.update(media_path=str(saved), media_paths=[str(saved)])
-                    image = saved
                 except Exception as exc:
-                    job['artifact_error'] = repr(exc)
+                    _measurement_issue(job, 'artifact_error', f'流媒体图片存档失败：{type(exc).__name__}')
                 try:
                     if COMPACT_PHOTO_ONLY:
                         await send_telegram_photo(bot, chat_id, image)
@@ -4224,29 +5192,28 @@ async def run_stream_task(bot, chat_id, s, jid):
         except Exception as exc:
             job['render_error'] = repr(exc)
         if not delivered:
-            # Send useful chunks rather than silently truncating a large unified report.
-            plain = strip_ansi(terminal)
-            for start in range(0, len(plain), 2800):
-                try:
-                    await bot.send_message(chat_id,
-                        f'🎬 <b>{safe(s.get("name"))} 流媒体完整报告（文本）</b>\n' +
-                        (stream_source_offer(job) + '\n' if start == 0 else '') +
-                        '<pre>' + safe(plain[start:start+2800]) + '</pre>',
-                        parse_mode=ParseMode.HTML)
-                except Exception as exc:
-                    job['delivery_error'] = (job.get('delivery_error', '') + '; ' + repr(exc)).strip('; ')
-                    break
-    except asyncio.CancelledError:
-        job['status'] = 'cancelled'
-        raise
-    except Exception as exc:
-        job.update(status='failed', error=repr(exc))
+            await _measurement_message(job, bot, chat_id,
+                f'🎬 <b>{safe(s.get("name"))} 流媒体完整报告（文本）</b>\n' + stream_source_offer(job))
+            await _measurement_original(job, bot, chat_id, terminal)
+        if cleanup_error:
+            await _measurement_message(job, bot, chat_id, f'⚠️ 流媒体临时文件清理未核实：{safe(cleanup_error)}')
+    except asyncio.CancelledError as exc:
         if getattr(exc, 'supplement_cleanup_error', None):
             job['cleanup_error'] = exc.supplement_cleanup_error
-        try:
-            await bot.send_message(chat_id, f'⚠️ <b>{safe(s.get("name"))} 新版完整检测未完成</b>：<code>{safe(trim_log(str(exc), 700))}</code>', parse_mode=ParseMode.HTML)
-        except Exception as delivery:
-            job['delivery_error'] = repr(delivery)
+        _measurement_cancelled(job)
+        raise
+    except Exception as exc:
+        if job.get('status') in ('done', 'inconclusive'):
+            _measurement_issue(job, 'delivery_error', f'流媒体交付失败：{type(exc).__name__}')
+            return
+        detail = trim_log(str(exc) or type(exc).__name__, 700)
+        job.update(status='failed', error=repr(exc), log=detail)
+        if getattr(exc, 'supplement_cleanup_error', None):
+            job['cleanup_error'] = exc.supplement_cleanup_error
+        if job.get('cleanup_error'):
+            detail += '\n临时文件清理未核实：' + job['cleanup_error']
+        await _measurement_message(job, bot, chat_id,
+            f'⚠️ <b>{safe(s.get("name"))} 新版完整检测未完成</b>：<code>{safe(detail)}</code>')
     finally:
         try:
             finish_job(jid, key)
@@ -4279,6 +5246,24 @@ def nodequality_post_cleanup_exit_1(code, out, *, nq=None, report_links=()):
     return not any(err in tail for err in error_markers)
 
 
+def nodequality_result_error(out, mask):
+    """A combined URL and cleanup exit status do not prove any test ran."""
+    clean = strip_ansi(out or '')
+    failure = re.search(r'GUKO_NQ_(DOWNLOAD|INVALID)=([A-Za-z0-9_]+)', clean)
+    if failure:
+        reason = '下载失败' if failure[1] == 'DOWNLOAD' else '脚本内容或格式校验失败'
+        return f'{failure[2]}：{reason}'
+    if re.search(r'(?im)^(?:bash|/dev/fd/\d+|[^\n:]+\.sh): line \d+: syntax error|^\s*<\?xml\b', clean):
+        return '检测脚本执行异常，可能收到错误页面'
+    receipts = re.findall(r'(?m)^GUKO_NQ_RESULTS=(\d{1,2})\r?$', clean)
+    if len(receipts) != 1 or int(receipts[0]) & ~mask:
+        return '无法核实本次分项结果，请查看原始输出'
+    missing = mask & ~int(receipts[0])
+    if missing:
+        return '缺少有效结果：' + '、'.join(label for _, label, _, _ in nq_selected(missing))
+    return ''
+
+
 async def run_nq_task(bot, chat_id, s, jid, mask=NQ_ALL_MASK, ip_mode='4'):
     key = (server_id(s), 'nq')
     work_dir = None
@@ -4307,9 +5292,11 @@ async def run_nq_task(bot, chat_id, s, jid, mask=NQ_ALL_MASK, ip_mode='4'):
                 report_links.append((label, urls[-1]))
         image_ok = False
         image_error = ''
-        # Full selections keep their combined link only. For partial selections,
-        # use this invocation's official raw logs, never old directories or SVG.
-        if mask != NQ_ALL_MASK:
+        result_error = nodequality_result_error(out, mask)
+        if code == 65 and 'GUKO_NQ_' not in out:
+            result_error = 'NodeQuality 主脚本下载或摘要校验失败'
+        # Never render an empty failure as a report. Keep any real partial links.
+        if mask != NQ_ALL_MASK and (not result_error or report_links):
             try:
                 try:
                     raw_logs = await read_nodequality_ansi_logs(s, work_dir, mask)
@@ -4325,22 +5312,19 @@ async def run_nq_task(bot, chat_id, s, jid, mask=NQ_ALL_MASK, ip_mode='4'):
                         url = urls[-1]
                         report_links.append((label, url))
                     image_entries.append((label, url))
-                sent = await send_ansi_report_images(bot, chat_id, image_entries, f"nq-{server_id(s)}", raw_logs)
-                media_paths = []
-                clear_result_files(s, 'nq')
-                for label, url, png in sent:
-                    saved = persist_result_file(s, 'nq', png, f'-{label}.png', clear=False)
-                    if saved:
-                        media_paths.append(saved)
-                if media_paths:
-                    JOBS[jid].update({'media_paths': media_paths})
+                await send_ansi_report_images(bot, chat_id, image_entries, f"nq-{server_id(s)}", raw_logs, server=s, jid=jid)
                 image_ok = True
             except Exception as e:
                 image_error = str(e) or type(e).__name__
-        final_ok = bool(out.strip()) and (
+                if not JOBS[jid].get('delivery_error'):
+                    JOBS[jid]['render_error'] = image_error
+
+        final_ok = not result_error and (
             code == 0 or nodequality_post_cleanup_exit_1(code, out, nq=nq, report_links=report_links)
         )
-        if not nq and not report_links or image_error:
+        if result_error:
+            JOBS[jid]['log'] = out + '\n' + result_error
+        if (not nq and not report_links) or image_error:
             JOBS[jid]['extraction_error'] = image_error or '未提取既有展示链接；原输出保留'
             await send_original_output(bot, chat_id, out, job=JOBS[jid])
         JOBS[jid]['exit_code'] = code
@@ -4348,22 +5332,28 @@ async def run_nq_task(bot, chat_id, s, jid, mask=NQ_ALL_MASK, ip_mode='4'):
         msg = f"✅ {safe(s.get('name'))} NodeQuality 完成：{safe(selected_text)}；{safe(ip_text)}" if final_ok else f"❌ {safe(s.get('name'))} NodeQuality 失败：{safe(selected_text)}；{safe(ip_text)}"
         if ipv6_status is not None and not ipv6_status[0]:
             msg += '\n\n⚠️ 没有可用 IPv6，已更新服务器 IP 状态；本次仅测试 IPv4。'
+        if result_error:
+            msg += '\n\n' + safe(result_error)
         if nq:
-            msg += f"\n\nNodeQuality:\n{safe(nq)}"
+            title = '上游链接（结果未通过核验）' if result_error else 'NodeQuality'
+            msg += f"\n\n{title}:\n{safe(nq)}"
         if gb_urls:
             msg += "\n\nGeekbench:\n" + "\n".join(safe(u) for u in gb_urls)
-        if mask != NQ_ALL_MASK and not image_ok:
+        if (mask != NQ_ALL_MASK or result_error) and not image_ok:
             if report_links:
                 msg += "\n\n分项报告：\n" + "\n".join(f"- {safe(label)}: {safe(url)}" for label, url in report_links)
             if image_error:
-                msg += f"\n\n转 PNG 失败：<code>{safe(image_error)}</code>"
+                msg += ('\n\n分项图片发送失败' if image_error == '分项图片发送失败' else f"\n\n转 PNG 失败：<code>{safe(image_error)}</code>")
         if not nq and not report_links:
-            msg += f"\n\n未解析到既有展示链接，完整原输出已转发；摘要：\n<pre>{safe(trim_log(out))}</pre>"
+            delivery = '原始输出未完整发送' if JOBS[jid].get('delivery_error') else '原始输出已转发'
+            msg += f"\n\n未解析到既有展示链接，{delivery}；摘要：\n<pre>{safe(trim_log(out, 1800))}</pre>"
         msg += f"\n\n{script_command_html('nq', selected=selected_text, ip_mode=ip_text, source=JOBS[jid].get('tool_source'))}"
         await bot.send_message(chat_id, msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     except Exception as e:
         if JOBS[jid].get('status') == 'done':
-            JOBS[jid]['delivery_error'] = repr(e)
+            JOBS[jid]['delivery_error'] = type(e).__name__
+            await bot.send_message(chat_id, 'NodeQuality 检测完成，结果发送失败，可从历史记录重发。')
+            return
         else:
             JOBS[jid].update(status='failed')
             JOBS[jid].setdefault('log', repr(e))
@@ -4379,125 +5369,156 @@ async def run_nq_task(bot, chat_id, s, jid, mask=NQ_ALL_MASK, ip_mode='4'):
             finish_job(jid, key)
 
 
-async def send_history_result(bot, chat_id, s, kind):
-    item = history_item_for(s, kind)
-    if not item:
-        await bot.send_message(chat_id, f'暂无 {safe(KIND_NAME.get(kind, kind))} 历史。', parse_mode=ParseMode.HTML)
+def _history_file(s, kind, raw, limit):
+    path = Path(raw)
+    roots = [kind_result_dir(s, kind)]
+    if kind == 'stream':
+        roots.append(kind_result_dir(s, 'stream-unified'))
+    try:
+        if not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit:
+            if any(path.resolve().is_relative_to(root.resolve()) for root in roots):
+                return path
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+async def _send_archived_text(bot, chat_id, s, item):
+    kind = item['kind']
+    proxy = kind in kat_proxy.KINDS and item.get('proxy_report_path')
+    path = _history_file(s, kind, proxy or item['raw_path'], 800000 if proxy else ANSI_MAX_BYTES)
+    if not path:
+        await bot.send_message(chat_id, '历史输出不可安全读取；未重新执行或补造报告。')
+        return False
+    text = path.read_text(encoding='utf-8', errors='strict')
+    if kind == 'gb5':
+        # Pre-upgrade originals are read-only; never forward claim parameters.
+        text = sanitize_geekbench5_output(text)
+    if proxy and len(safe(text).encode('utf-16-le')) <= 6400:
+        await send_kat_output(bot, chat_id, text)
+        return True
+    caption = f'{_short(KIND_NAME.get(kind, kind))} · {_short(item.get("job_id"))} · {_short(item.get("status"))} · 原始存档'
+    return await bot.send_document(chat_id, document=text.encode('utf-8'), filename='original-output.txt', caption=caption) is not False
+
+
+async def send_history_result(bot, chat_id, s, kind, jid=None, *, raw_only=False, item=None):
+    if item is None:
+        item = history_item_for(s, kind, jid) if jid is not None else history_item_for(s, kind)
+    if not item or item.get('kind') != kind or (jid is not None and item.get('job_id') != jid):
+        await bot.send_message(chat_id, '未找到唯一匹配的历史任务。')
         return False
     if kind in kat_proxy.KINDS and item.get('proxy_report_path'):
-        path = Path(item['proxy_report_path'])
-        root = kind_result_dir(s, kind)
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size > 800000:
-            await bot.send_message(chat_id, 'Kat历史完整报告不可读取；未重新检测或补造结果。')
-            return False
-        await send_kat_output(bot, chat_id, path.read_text(encoding='utf-8'))
-        return True
-    if item.get('raw_path') and (item.get('extraction_error') or not item.get('media_paths') and not item.get('urls')):
-        raw = Path(item['raw_path'])
-        root = kind_result_dir(s, 'stream-unified' if kind == 'stream' else kind)
-        if raw.is_symlink() or not raw.is_file() or not raw.resolve().is_relative_to(root.resolve()) or raw.stat().st_size > ANSI_MAX_BYTES:
-            await bot.send_message(chat_id, '原始历史输出不可安全读取；未重新执行或补造报告。')
-            return False
-        return await send_original_output(bot, chat_id, raw.read_text(encoding='utf-8', errors='strict'))
+        return await _send_archived_text(bot, chat_id, s, item)
+    if raw_only:
+        return bool(item.get('raw_path')) and await _send_archived_text(bot, chat_id, s, item)
+    if item.get('status') != 'done' and not (kind == 'stream' and item.get('status') == 'inconclusive'):
+        await bot.send_message(chat_id, '该任务没有已确认的完整结果。')
+        return False
     media_paths = []
     for x in item.get('media_paths') or []:
-        p = Path(x)
-        if p.exists() and p.is_file() and p.stat().st_size > 0:
-            media_paths.append(p)
-    if kind == 'ipq':
-        errors = []
-        for media in media_paths:
-            try:
-                await send_telegram_photo(bot, chat_id, media)
-            except Exception as e:
-                errors.append(str(e))
-        text = history_detail_text(s, kind)
-        if errors:
-            text += '\n\n图片重发失败：' + safe(trim_log('；'.join(errors), 500))
-        await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        return bool(media_paths or item.get('urls'))
+        path = Path(x)
+        if not _usable_image(path):
+            continue
+        if item.get('job_store_v2') and not _history_file(s, kind, x, 64 * 2**20):
+            continue
+        media_paths.append(path)
+    if item.get('raw_path') and (item.get('extraction_error') or not media_paths and not item.get('urls')):
+        return await _send_archived_text(bot, chat_id, s, item)
+    report = None
     if kind == 'tcpq':
-        if item.get('status') != 'done':
-            await bot.send_message(
-                chat_id,
-                f"❌ {safe(s.get('name'))} 最近一次 TCPQuality 状态为 "
-                f"<code>{safe(item.get('status') or '-')}</code>，暂无可重发的完整报告。",
-                parse_mode=ParseMode.HTML,
-            )
-            return False
-        mode = item.get('target') or 'v4'
-        mode_config = TCPQUALITY_MODES.get(mode)
-        selected = item.get('selected') or (mode_config or {}).get('label') or '-'
-        if mode_config and not mode_config['report_required']:
-            log_tail = tcpquality_text_output(item.get('log_tail') or '')
-            if not log_tail:
-                await bot.send_message(
-                    chat_id,
-                    f"⚠️ {safe(s.get('name'))} 最近一次回程识别没有可重发的文本结果。",
-                    parse_mode=ParseMode.HTML,
-                )
+        mode = str(item.get('target') or 'v4')
+        config = TCPQUALITY_MODES.get(mode)
+        selected = item.get('selected') or (config or {}).get('label') or '-'
+        header = f'✅ {safe(_short(s.get("name")))} TCPQuality：{safe(_short(selected))}'
+        command = script_command_html('tcpq', mode=mode if config else 'v4', source=item.get('tool_source'))
+        if config and not config['report_required']:
+            text = tcpquality_text_output(item.get('log_tail') or '')
+            if not text:
+                await bot.send_message(chat_id, '该任务没有可重发的回程识别结果。')
                 return False
-            await bot.send_message(
-                chat_id,
-                f"✅ {safe(s.get('name'))} TCPQuality 完成：{safe(selected)}\n\n"
-                f"{script_command_html('tcpq', mode=mode, source=item.get('tool_source'))}",
-                parse_mode=ParseMode.HTML,
-            )
-            await send_long_text(bot, chat_id, log_tail)
-            return True
-        report = validated_tcpquality_url(item.get('report_url'))
+            await bot.send_message(chat_id, _html_lines([header, command]), parse_mode=ParseMode.HTML)
+            if len(text.encode('utf-16-le')) <= 7600:
+                return await bot.send_message(chat_id, text) is not False
+            return await bot.send_document(chat_id, document=text.encode(), filename='history-tail.txt') is not False
+        report = validated_tcpquality_url(item.get('report_url')) or next(
+            (u for x in item.get('urls') or [] if (u := validated_tcpquality_url(x))), None)
         if not report:
-            report = next(
-                (validated for url in (item.get('urls') or []) if (validated := validated_tcpquality_url(url))),
-                None,
-            )
-        if not report:
-            await bot.send_message(
-                chat_id,
-                f"⚠️ {safe(s.get('name'))} 最近一次 TCPQuality 没有有效的官方报告链接。",
-                parse_mode=ParseMode.HTML,
-            )
+            await bot.send_message(chat_id, '该任务没有有效的 TCPQuality 官方报告链接。')
             return False
-        photo_errors = []
-        for media in media_paths:
-            try:
-                await send_telegram_photo(bot, chat_id, media)
-            except Exception as photo_error:
-                photo_errors.append(trim_log(str(photo_error), 200))
-        msg = f"✅ {safe(s.get('name'))} TCPQuality 完成：{safe(selected)}\n\n{safe(report)}"
-        safe_mode = mode if mode in TCPQUALITY_MODES else 'v4'
-        msg += f"\n\n{script_command_html('tcpq', mode=safe_mode, source=item.get('tool_source'))}"
-        if photo_errors:
-            msg += f"\n\n报告图重发失败：<code>{safe('；'.join(photo_errors))}</code>"
-        await bot.send_message(chat_id, msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        return True
-    if kind == 'nq':
-        urls = item.get('urls') or []
-        nq = next((u for u in urls if 'nodequality.com/r/' in u), None)
-        gb_urls = [u for u in urls if 'browser.geekbench.com/' in u]
-        report_urls = [u for u in urls if 'Report.Check.Place/' in u]
-        selected = item.get('selected') or '-'
-        ip_mode = item.get('ip_mode') or '-'
-        is_full_nq = selected == nq_selected_text(NQ_ALL_MASK)
-        if not is_full_nq:
-            for media in media_paths:
-                await send_telegram_photo(bot, chat_id, media)
-        msg = f"✅ {safe(s.get('name'))} NodeQuality 完成：{safe(selected)}；{safe(ip_mode)}"
-        if nq:
-            msg += f"\n\nNodeQuality:\n{safe(nq)}"
-        if gb_urls:
-            msg += "\n\nGeekbench:\n" + "\n".join(safe(u) for u in gb_urls)
-        if not media_paths and report_urls:
-            msg += "\n\n分项报告：\n" + "\n".join(f"- {safe(u)}" for u in report_urls)
-        msg += f"\n\n{script_command_html('nq', selected=selected, ip_mode=ip_mode, source=item.get('tool_source'))}"
-        await bot.send_message(chat_id, msg, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-        return True
-    if media_paths:
-        for media in media_paths:
-            await send_telegram_photo(bot, chat_id, media)
-        return True
-    await bot.send_message(chat_id, history_detail_text(s, kind), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-    return True
+    delivered = 0
+    for media in media_paths:
+        try:
+            if await send_telegram_photo(bot, chat_id, media) is not False:
+                delivered += 1
+        except Exception:
+            continue  # Other images, links or a raw report can still be sent.
+    failed = delivered != len(item.get('media_paths') or [])
+    if report:
+        lines = [header, safe(report), command]
+        if failed:
+            lines.append('部分报告图缺失或重发失败。')
+        return await bot.send_message(chat_id, _html_lines(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True) is not False
+    if kind in ('ipq', 'nq') or not delivered or failed:
+        text = history_detail_text(s, kind, item=item)
+        if failed:
+            text += '\n部分报告图缺失或重发失败。'
+        sent = await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        if not delivered and item.get('raw_path') and not item.get('urls'):
+            return await _send_archived_text(bot, chat_id, s, item)
+        if sent is not False and any(safe(url) in text for url in item.get('urls') or [] if url):
+            return True
+    return delivered > 0 and not failed
+
+
+_HISTORY_PROBLEM = '历史存储不可用，请核对挂载、权限、文件格式和写前副本；未重置或重新执行。'
+
+
+async def _on_history_button(q, bot, data):
+    parts = data.split(':')
+    action, sid = parts[:2]
+    s = find_server_by_id(sid)
+    if not s or not sid or str(server_id(s)) != sid:
+        await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
+        return
+    back = [[InlineKeyboardButton('↩️ 返回历史记录', callback_data=f'hist:{sid}')],
+            [InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')]]
+    markup = InlineKeyboardMarkup(back)
+    text = '历史记录已变更或任务不存在，请刷新后重新选择。'
+    try:
+        if action == 'hist' and len(parts) == 2:
+            items = server_history(s, None)
+            text, markup = history_text(s, items), history_markup(s, items)
+        elif action == 'histp' and len(parts) == 4 and re.fullmatch(r'[a-zA-Z0-9_-]{1,12}', parts[2]) and parts[3].isdigit():
+            text, markup = _history_page(s, parts[2], int(parts[3]))
+        elif action in ('histd', 'histj', 'histr') and len(parts) == 3:
+            # histd is the previous latest-by-kind button. All newly rendered
+            # job buttons are bound to a single record, never a page ordinal.
+            item = history_item_for(s, parts[2]) if action == 'histd' else _history_by_token(s, parts[2])
+            if item and item.get('kind'):
+                kind = item['kind']
+                jid = item.get('job_id')
+                text = history_detail_text(s, kind, item=item)
+                raw = action == 'histr'
+                ready = (item.get('status') == 'done' or kind == 'stream' and item.get('status') == 'inconclusive')
+                resend = (raw and item.get('raw_path') or kind in kat_proxy.KINDS and item.get('proxy_report_path')
+                          or ready and (item.get('media_paths') or item.get('urls') or item.get('raw_path') or kind == 'tcpq'))
+                if resend:
+                    try:
+                        sent = await send_history_result(bot, q.message.chat_id, s, kind, jid, raw_only=raw, item=item)
+                    except Exception as exc:
+                        print('历史交付失败', type(exc).__name__, flush=True)
+                        sent = False
+                    text += '\n已重发可用存档。' if sent else '\n未能完整重发，未重新执行。'
+                rows = []
+                if item.get('raw_path') and not raw:
+                    rows.append([InlineKeyboardButton('📄 发送原始报告', callback_data=f'histr:{sid}:{_history_token(item)}')])
+                if re.fullmatch(r'[a-zA-Z0-9_-]{1,12}', kind):
+                    rows.append([InlineKeyboardButton('同类任务', callback_data=f'histp:{sid}:{kind}:0')])
+                markup = InlineKeyboardMarkup(rows + back)
+    except (ValueError, OSError, RecursionError):
+        text = _HISTORY_PROBLEM
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=markup)
 
 
 async def send_or_edit(update: Update, text, markup=None):
@@ -4529,8 +5550,8 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def addserver_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await admin_guard(update): return
-    clear_add_session(update.effective_chat.id)
-    await update.message.reply_text(add_help_text(), parse_mode=ParseMode.HTML, reply_markup=add_start_markup())
+    sess = add_session(update, 'add_start')
+    await _prompt(update, sess, add_help_text(), add_start_markup(sess))
 
 
 async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4549,11 +5570,7 @@ async def export_config_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await admin_guard(update): return
     data = redact_inventory(load_inventory())
     text = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
-    path = TMP_DIR / f'guko-export-redacted-{int(time.time())}.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    with path.open('rb') as f:
-        await update.message.reply_document(document=f, filename='guko-servers-redacted.json', caption='已导出脱敏配置（密码已隐藏）。')
+    await update.message.reply_document(document=io.BytesIO(text.encode()), filename='guko-servers-redacted.json', caption='已导出脱敏配置（密码已隐藏）。')
 
 
 async def testall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4576,8 +5593,13 @@ async def testall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg = ssh_config(s)
         lines.append(f'{mark} {s.get("name")}  {cfg.get("user")}@{cfg.get("host")}:{cfg.get("port")}')
         if not ok:
-            lines.append('   ' + strip_ansi(out).splitlines()[-1][:120] if out else '   无输出')
-    await msg.edit_text('<pre>' + safe('\n'.join(lines)[-3500:]) + '</pre>', parse_mode=ParseMode.HTML)
+            lines.append('   ' + (strip_ansi(out).splitlines() or ['无输出'])[-1][:120])
+    report = '\n'.join(lines)
+    if len(report.encode('utf-16-le')) > 7600:
+        await update.message.reply_document(document=io.BytesIO(report.encode()), filename='GUKO-ssh.txt')
+        await msg.edit_text(f'SSH 检查完成：{len(results)} 台，完整结果见附件。')
+    else:
+        await msg.edit_text('<pre>' + safe(report) + '</pre>', parse_mode=ParseMode.HTML)
 
 
 async def testssh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4601,172 +5623,247 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     s = find_server(' '.join(context.args), load_inventory().get('servers', []))
     if not s:
-        await update.message.reply_text('没找到这台服务器。')
+        await update.message.reply_text('没找到唯一的服务器。')
         return
-    await update.message.reply_text(history_text(s), parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=history_markup(s))
+    try:
+        items = server_history(s, None)
+    except (ValueError, OSError, RecursionError):
+        await update.message.reply_text(_HISTORY_PROBLEM)
+        return
+    await update.message.reply_text(history_text(s, items), parse_mode=ParseMode.HTML, disable_web_page_preview=True,
+                                    reply_markup=history_markup(s, items))
 
 
 async def jobs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update): return
-    if not JOBS:
-        await update.message.reply_text('暂无后台任务。')
+    jobs = list(reversed(JOBS.items()))
+    jobs.sort(key=lambda x: bool(x[1].get('_finished')))
+    pages = max(1, (len(jobs) + 7) // 8)
+    page = int(context.args[0]) if context.args and re.fullmatch(r'[0-9]{1,5}', context.args[0]) else 1
+    page = min(max(1, page), pages)
+    lines = [f'后台任务 {len(RUNNING)}/{MAX_RUNNING_JOBS} · 第 {page}/{pages} 页' if jobs else '暂无后台任务。']
+    if _STORAGE_MESSAGE:
+        lines.append(safe(_STORAGE_MESSAGE))
+    for jid, job in jobs[(page-1)*8:page*8]:
+        warning = ' ⚠️历史未确认' if job.get('history_error') else ' ⚠️交付异常' if job.get('delivery_error') else ''
+        lines.append(f'<code>{safe(_short(jid, 48))}</code> {safe(_short(job.get("server"), 36))} '
+                     f'{safe(_short(job.get("kind"), 20))} · {safe(_short(job.get("status"), 20))}{warning}')
+    if page < pages:
+        lines.append(f'下一页：/jobs {page+1}')
+    await update.message.reply_text(_html_lines(lines), parse_mode=ParseMode.HTML)
+
+
+async def _bulk_lines_prompt(update, sess, mode, shared=None):
+    sess = add_session(update, 'bulk_lines', sess, auth_mode=mode, shared_auth=shared,
+                       defaults=_defaults_snapshot())
+    await _prompt(update, sess, bulk_lines_text(sess))
+
+
+async def _receive_key(update, context, sess, content, filename='telegram-key'):
+    if _active_session(update) is not sess or not is_admin(update):
         return
-    lines = []
-    for jid, j in list(JOBS.items())[-10:]:
-        lines.append(f"{jid}: {j.get('server')} {j.get('kind')} {j.get('status')}")
-    await update.message.reply_text('<pre>' + safe('\n'.join(lines)) + '</pre>', parse_mode=ParseMode.HTML)
+    try:
+        path = save_private_key(update.effective_chat.id, content, filename)
+    except (ValueError, OSError):
+        await update.message.reply_text('无法保存私钥，请检查文件大小、编码及 BEGIN/END 标记后重试。')
+        return
+    sess['pending_key'] = path
+    if sess['step'] == 'single_key_text':
+        sess.update(key=path, auth_kind='key')
+        await finish_single_add(update, context, sess)
+    else:
+        await _bulk_lines_prompt(update, sess, 'key', path)
 
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await guard(update): return
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    sess = ADD_SESSIONS.get(chat_id) if chat_id is not None else None
-    if not sess or sess.get('step') not in ('single_key_text', 'bulk_shared_key_text'):
-        await update.message.reply_text('收到文件了，但当前没有等待密钥上传。请先点“添加服务器”。')
+    if not await admin_guard(update):
+        clear_add_session(update)
+        return
+    sess = _input_session(update)
+    if not sess or sess['step'] not in ('single_key_text', 'bulk_shared_key_text'):
+        await update.message.reply_text('当前没有等待密钥上传，请先选择上传私钥。')
         return
     doc = update.message.document
     if not doc:
         return
     if doc.file_size and doc.file_size > 128 * 1024:
-        await update.message.reply_text('密钥文件太大了，不像 SSH 私钥。')
+        await update.message.reply_text('密钥文件不能超过 128 KiB。')
         return
     await update.message.chat.send_action(ChatAction.TYPING)
     f = await doc.get_file()
     data = await f.download_as_bytearray()
-    try:
-        key_path = save_private_key(chat_id, bytes(data), doc.file_name or 'telegram-key')
-    except Exception as e:
-        await update.message.reply_text(f'密钥识别失败：{safe(e)}', parse_mode=ParseMode.HTML)
+    if len(data) > 128 * 1024:
+        await update.message.reply_text('密钥文件不能超过 128 KiB。')
         return
-    if sess.get('step') == 'single_key_text':
-        add_session(chat_id, key=key_path, auth_kind='key')
-        await finish_single_add(update, context, ADD_SESSIONS[chat_id])
-    else:
-        add_session(chat_id, auth_mode='key', shared_auth=key_path, step='bulk_lines')
-        await update.message.reply_text('密钥已保存。现在发送服务器列表，每行一台。\n\n格式：<code>名称 IP 用户</code>', parse_mode=ParseMode.HTML)
+    await _receive_key(update, context, sess, bytes(data), doc.file_name or 'telegram-key')
+
+
+def _valid_port(text):
+    return bool(re.fullmatch(r'[0-9]{1,5}', text) and 1 <= int(text) <= 65535)
+
+
+def _edit_patch(field, text):
+    val = text.strip()
+    if not val or '\x00' in text or '\n' in text or '\r' in text:
+        raise ValueError('请发送非空的单行内容。')
+    if field == 'name':
+        return {'name': val}
+    if field == 'host':
+        host, port = parse_host_port(val)
+        if not is_valid_hostname(host) or (port is not None and not 1 <= port <= 65535):
+            raise ValueError('请输入正确的 IP 或域名，可附加 :端口（1–65535）。')
+        patch = {'host': host, 'ssh': {'host': host}}
+        if port is not None:
+            patch['ssh']['port'] = port
+        return patch
+    if field in ('port', 'user') and val == '默认':
+        return {'ssh': {field: None}}
+    if field == 'port':
+        if not _valid_port(val):
+            raise ValueError('端口必须是 1–65535 之间的整数。')
+        return {'ssh': {'port': int(val)}}
+    if field == 'user':
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*\$?', val):
+            raise ValueError('请输入正确的 SSH 用户名。')
+        return {'ssh': {'user': val}}
+    if field == 'key':
+        return {'ssh': {'auth': 'key', 'key': os.path.expanduser(val), 'password': None}}
+    if field == 'password':
+        return {'ssh': {'auth': 'password', 'password': text, 'key': None}}
+    raise ValueError('未知编辑字段。')
+
+
+def _preview_edit(s, patch):
+    merged = {**s, **patch}
+    ssh_patch = patch.get('ssh', {})
+    merged['ssh'] = {**(s.get('ssh') or {}), **ssh_patch}
+    for key, value in ssh_patch.items():
+        if value is None:
+            merged.pop(key, None)  # Explicit reset must not resurrect a legacy flat override.
+            merged['ssh'].pop(key, None)
+    return _endpoint(merged)
+
+
+async def _apply_edit(update, sess, patch):
+    try:
+        with _INVENTORY_LOCK:
+            if _active_session(update) is not sess or not is_admin(update):
+                return
+            current = _same_target(sess)
+            if not current or ('preview' in sess and _preview_edit(current, patch) != sess['preview']):
+                updated = None
+            else:
+                updated = update_server_by_id(sess['sid'], patch)
+    except ValueError as exc:
+        clear_add_session(update)
+        await update.effective_message.reply_text('未更新，请检查配置冲突。\n' + str(exc)[:1000])
+        return
+    if not updated:
+        await _changed(update)
+        return
+    clear_add_session(update)
+    await send_or_edit(update, f'已更新：<b>{safe(updated.get("name"))}</b>\n'
+                       f'<code>{safe(_endpoint_text(_endpoint(updated)))}</code>', server_markup(updated))
+
+
+async def _edit_value(update, sess, text):
+    current = _same_target(sess)
+    if not current:
+        await _changed(update)
+        return
+    try:
+        patch = _edit_patch(sess['field'], text)
+    except ValueError as exc:
+        await update.message.reply_text(str(exc)[:300])
+        return
+    if sess['field'] in ('host', 'port', 'user'):
+        endpoint = _preview_edit(current, patch)
+        if endpoint != sess['endpoint']:
+            sess = add_session(update, 'edit_confirm', sess, patch=patch, preview=endpoint)
+            await _prompt(update, sess,
+                          f'确认修改 <b>{safe(current.get("name"))}</b> 的 SSH 目标？\n'
+                          f'原：<code>{safe(_endpoint_text(sess["endpoint"]))}</code>\n'
+                          f'新：<code>{safe(_endpoint_text(endpoint))}</code>\n'
+                          '沿用原认证设置。目标变化后旧的自动探测缓存将失效。',
+                          _step_markup(sess, [[('✅ 确认修改', 'add:confirm')], _CANCEL]))
+            return
+    await _apply_edit(update, sess, patch)
+
+
+async def _nexttrace_input(update, context, sess, text):
+    clear_add_session(update)
+    if not tool_enabled('nexttrace'):
+        await update.message.reply_text('NextTrace 已停用。')
+        return
+    s = _same_target(sess)
+    if not s:
+        await _changed(update)
+        return
+    target = text.strip()
+    try:
+        target = guko_chart_target.parse_chart_target(target)
+    except ValueError:
+        await update.message.reply_text('请使用完整的 IPv4 或域名，已取消这次 NextTrace。')
+        return
+    chat_id = update.effective_chat.id
+    jid = launch_job(s, 'nexttrace', run_nexttrace_task, context.bot, chat_id, s, target, target=target)
+    await bot_task_started_notice(context.bot, chat_id, s, f'NextTrace {safe(target)}', jid is not None)
 
 
 async def fallback_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await guard(update): return
+    if not await guard(update):
+        clear_add_session(update)
+        return
+    sess = _input_session(update)
+    if not sess:
+        return
     text = update.message.text or ''
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    sess = ADD_SESSIONS.get(chat_id) if chat_id is not None else None
-    if sess:
-        step = sess.get('step')
-        if step == 'single_basic':
-            parts = shlex.split(text)
-            if len(parts) < 2:
-                await update.message.reply_text('格式：<code>名称 IP [端口] [用户]</code>\n例：<code>hk-01 1.2.3.4 22 root</code>', parse_mode=ParseMode.HTML)
-                return
-            host, embedded_port = parse_host_port(parts[1])
-            if not is_valid_hostname(host):
-                await update.message.reply_text('IP/域名看起来不对，重新发一次。')
-                return
-            port = embedded_port
-            user = 'root'
-            if len(parts) >= 3 and parts[2].isdigit():
-                port = int(parts[2])
-                if len(parts) >= 4:
-                    user = parts[3]
-            elif len(parts) >= 3:
-                user = parts[2]
-            add_session(chat_id, step='single_auth', name=parts[0], host=host, port=port or 22, user=user)
-            await update.message.reply_text('选择这台服务器的登录方式：', reply_markup=add_auth_markup())
+    step = sess['step']
+    if step == 'nexttrace':
+        await _nexttrace_input(update, context, sess, text)
+        return
+    if not await admin_guard(update): return
+    if step == 'single_basic':
+        # Use the same quote, host, port, optional user and excess-column rules
+        # as bulk import. Do not materialize inherited user/port as root/22.
+        items, errors = await asyncio.to_thread(parse_bulk_lines, text) if len(text.splitlines()) == 1 else ([], [])
+        if _active_session(update) is not sess:
             return
-        if step == 'single_password':
-            add_session(chat_id, password=text.strip(), auth_kind='password')
-            await finish_single_add(update, context, ADD_SESSIONS[chat_id])
+        if errors or len(items) != 1:
+            await update.message.reply_text('请只发送一行：名称 IP [端口] [用户]。端口为 1–65535。\n'
+                                            + '\n'.join(errors[:1])[:300])
             return
-        if step == 'single_key_path':
-            key_path = os.path.expanduser(text.strip())
-            if not key_path:
-                await update.message.reply_text('密钥路径不能为空。')
-                return
-            add_session(chat_id, key=key_path, auth_kind='key')
-            await finish_single_add(update, context, ADD_SESSIONS[chat_id])
-            return
-        if step == 'single_key_text':
-            try:
-                key_path = save_private_key(chat_id, text, 'telegram-key')
-            except Exception as e:
-                await update.message.reply_text(f'密钥识别失败：{safe(e)}', parse_mode=ParseMode.HTML)
-                return
-            add_session(chat_id, key=key_path, auth_kind='key')
-            await finish_single_add(update, context, ADD_SESSIONS[chat_id])
-            return
-        if step == 'bulk_port':
-            if not text.strip().isdigit():
-                await update.message.reply_text('端口需要是数字，比如 22 或 53580。')
-                return
-            add_session(chat_id, same_port=int(text.strip()), step='bulk_auth')
-            await update.message.reply_text('端口已设置。现在选择认证方式：', reply_markup=bulk_auth_markup())
+        item = items[0]
+        ssh = item.get('ssh') or {}
+        inv = load_inventory()
+        sess = add_session(update, 'single_auth', sess, name=item['name'], host=item['host'],
+                           port=ssh.get('port'), user=ssh.get('user'), defaults=_defaults_snapshot(inv))
+        await _prompt(update, sess, f'登录目标：<code>{safe(_endpoint_text(_endpoint(item, inv)))}</code>\n'
+                      '请选择认证方式。保存后会通过 SSH 探测 IPv6。', add_auth_markup(sess))
+    elif step in ('single_key_text', 'bulk_shared_key_text'):
+        await _receive_key(update, context, sess, text)
+    elif step in ('single_password', 'bulk_shared_password', 'single_key_path'):
+        if not text.strip() or any(c in text for c in '\x00\r\n'):
+            await update.message.reply_text('请发送非空的单行内容。')
             return
         if step == 'bulk_shared_password':
-            add_session(chat_id, auth_mode='password', shared_auth=text.strip(), step='bulk_lines')
-            await update.message.reply_text('密码已记录。现在发送服务器列表，每行一台。\n\n格式：<code>名称 IP 用户</code>', parse_mode=ParseMode.HTML)
+            await _bulk_lines_prompt(update, sess, 'password', text)
             return
-        if step == 'bulk_shared_key_text':
-            try:
-                key_path = save_private_key(chat_id, text, 'bulk-key')
-            except Exception as e:
-                await update.message.reply_text(f'密钥识别失败：{safe(e)}', parse_mode=ParseMode.HTML)
-                return
-            add_session(chat_id, auth_mode='key', shared_auth=key_path, step='bulk_lines')
-            await update.message.reply_text('密钥已保存。现在发送服务器列表，每行一台。\n\n格式：<code>名称 IP 用户</code>', parse_mode=ParseMode.HTML)
+        if step == 'single_password':
+            sess.update(password=text, auth_kind='password')
+        else:
+            sess.update(key=os.path.expanduser(text.strip()), auth_kind='key')
+        await finish_single_add(update, context, sess)
+    elif step == 'bulk_port':
+        if not _valid_port(text.strip()):
+            await update.message.reply_text('端口必须是 1–65535 之间的整数。')
             return
-        if step == 'bulk_lines':
-            await finish_bulk_add(update, context, sess, text)
-            return
-        if step == 'edit_value':
-            sid = sess.get('sid')
-            field = sess.get('field')
-            s = find_server_by_id(sid)
-            if not s:
-                clear_add_session(chat_id)
-                await update.message.reply_text('这台服务器不在当前清单里。')
-                return
-            val = text.strip()
-            patch = {}
-            if field == 'name':
-                patch['name'] = val
-            elif field == 'host':
-                host, embedded_port = parse_host_port(val)
-                if not is_valid_hostname(host):
-                    await update.message.reply_text('IP/域名看起来不对，重新发一次。')
-                    return
-                patch['host'] = host
-                if embedded_port:
-                    patch['ssh'] = {'port': embedded_port}
-            elif field == 'port':
-                if not val.isdigit():
-                    await update.message.reply_text('端口需要是数字。')
-                    return
-                patch['ssh'] = {'port': int(val)}
-            elif field == 'user':
-                patch['ssh'] = {'user': val}
-            elif field == 'key':
-                patch['ssh'] = {'auth': 'key', 'key': os.path.expanduser(val)}
-            elif field == 'password':
-                patch['ssh'] = {'auth': 'password', 'password': val}
-            updated = update_server_by_id(sid, patch)
-            clear_add_session(chat_id)
-            await update.message.reply_text(f'已更新：<b>{safe(updated.get("name"))}</b>', parse_mode=ParseMode.HTML, reply_markup=server_markup(updated))
-            return
-    pending_sid = PENDING_NEXTTRACE.pop(chat_id, None) if chat_id is not None else None
-    if pending_sid:
-        s = find_server_by_id(pending_sid)
-        if not s:
-            await update.message.reply_text('刚才选择的服务器不在当前清单里。')
-            return
-        target = extract_ipv4(text) or normalize_domain(text)
-        if not target:
-            await update.message.reply_text('没识别到 IP 或域名，已取消这次 NextTrace。')
-            return
-        jid = launch_job(s, 'nexttrace', run_nexttrace_task, context.bot, chat_id, s, target, target=target)
-        await bot_task_started_notice(context.bot, chat_id, s, f'NextTrace {safe(target)}', jid is not None)
-        return
-    # 普通文本不再触发任何功能；只有点击 NextTrace 后的下一条 IP/域名才会被消费。
-    return
+        sess = add_session(update, 'bulk_auth', sess, same_port=int(text.strip()))
+        await _prompt(update, sess, f'统一端口 {sess["same_port"]}。请选择认证方式：', bulk_auth_markup(sess))
+    elif step == 'bulk_lines':
+        await finish_bulk_add(update, context, sess, text)
+    elif step == 'edit_value':
+        await _edit_value(update, sess, text)
 
 
 async def post_init(app: Application):
@@ -4793,6 +5890,9 @@ async def ip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
         await update.message.reply_text('用法：/ip <IPv4 或域名>')
         return
+    if not (tool_enabled('ippure') or tool_enabled('bgp')):
+        await update.message.reply_text('IP 图像工具未启用。')
+        return
     target = ' '.join(context.args)
     try:
         ip, host = await resolve_target_to_ipv4(target)
@@ -4804,6 +5904,9 @@ async def ip_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def nexttrace_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update): return
+    if not tool_enabled('nexttrace'):
+        await update.message.reply_text('NextTrace 未启用。')
+        return
     if not context.args:
         await update.message.reply_text('用法：/nexttrace <服务器名/IP/ID/别名> [目标IP或域名]\n例：/nexttrace 海创 1.1.1.1')
         return
@@ -4812,92 +5915,114 @@ async def nexttrace_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text('没找到这台服务器。')
         return
     target = context.args[1] if len(context.args) > 1 else '1.1.1.1'
-    if not (extract_ipv4(target) or normalize_domain(target)):
-        await update.message.reply_text('目标需要是 IPv4 或域名。')
+    try:
+        target = guko_chart_target.parse_chart_target(target)
+    except ValueError:
+        await update.message.reply_text('目标需要是完整的 IPv4 或域名。')
         return
     jid = launch_job(s, 'nexttrace', run_nexttrace_task, context.bot, update.effective_chat.id, s, target, target=target)
-    if jid:
-        await update.message.reply_text(f'🛣 已启动 {safe(s.get("name"))} NextTrace：{safe(target)}', parse_mode=ParseMode.HTML)
-    else:
-        await update.message.reply_text(f'这个任务已经在运行中：{safe(s.get("name"))} NextTrace：{safe(target)}', parse_mode=ParseMode.HTML)
+    await bot_task_started_notice(context.bot, update.effective_chat.id, s, f'NextTrace {safe(target)}', jid is not None)
 
 
-async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+BUTTONS = panel_callbacks.ButtonStore(lambda: panel_callbacks.endpoint_map(load_inventory(), server_id))
+
+
+async def dispatch_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Sole PTB callback entry. Never dispatch client-provided raw action text.
     if not await guard(update): return
     q = update.callback_query
-    await q.answer()
-    data = q.data or ''
+    data = BUTTONS.resolve(q.message.chat_id, q.data) if q.message and isinstance(q.data, str) else None
+    if not data:
+        await q.answer('此按钮已失效或服务器已变化，请用 /list 重新打开。', show_alert=True)
+        return
+    state = {'id': q.id, 'answered': False}
+    token = panel_callbacks.ack.set(state)
+    async def acknowledge():
+        if not state['answered']:
+            try:
+                await q.answer()
+            except Exception as exc:
+                print('callback acknowledgement failed:', type(exc).__name__, flush=True)
+    finished = asyncio.Event()
+    async def delayed_ack():
+        try:
+            await asyncio.wait_for(finished.wait(), 1)
+        except asyncio.TimeoutError:
+            pass
+        await acknowledge()
+    timer = asyncio.create_task(delayed_ack())
+    try:
+        await on_button(update, context, decoded=data)
+    finally:
+        finished.set()
+        panel_callbacks.ack.reset(token)
+        await timer
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE, *, decoded=None):
+    if not await guard(update): return
+    q = update.callback_query
+    data = decoded if decoded is not None else (q.data or '')
+    tool = panel_callbacks.tool_for(data, KAT_INSTALL_CONFIRMATIONS)
+    if tool and not tool_enabled(tool):
+        await q.answer('该功能未启用', show_alert=True)
+        return
     chat_id = q.message.chat_id if q.message else update.effective_chat.id
+    data, sess = await session_button(update, data, chat_id)
+    if data is None:
+        return
     if data == 'add:start':
         if not await admin_guard(update): return
-        clear_add_session(chat_id)
-        await q.edit_message_text(add_help_text(), parse_mode=ParseMode.HTML, reply_markup=add_start_markup())
+        sess = add_session(update, 'add_start')
+        await _prompt(update, sess, add_help_text(), add_start_markup(sess))
     elif data == 'add:one':
-        if not await admin_guard(update): return
-        add_session(chat_id, step='single_basic')
-        await q.edit_message_text(
-            '➕ 发送服务器信息：\n\n'
-            '<code>名称 IP [端口] [用户]</code>\n\n'
-            '例：<code>hk-01 1.2.3.4 22 root</code>\n'
-            '也支持：<code>hk-01 1.2.3.4:53580 root</code>',
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]])
-        )
+        sess = add_session(update, 'single_basic', sess)
+        await _prompt(update, sess,
+                      '➕ 发送一行服务器信息：\n<code>名称 IP [端口] [用户]</code>\n\n'
+                      '例：<code>hk-01 192.0.2.1 22 root</code>\n'
+                      '或：<code>hk-01 example.com:53580 admin</code>\n'
+                      '端口为 1–65535。省略用户或端口则继承默认设置。')
     elif data == 'add:bulk':
         if not await admin_guard(update): return
-        add_session(chat_id, step='bulk_choose_port')
-        await q.edit_message_text(bulk_help_text() + '\n\n先选择端口策略：', parse_mode=ParseMode.HTML, reply_markup=bulk_mode_markup())
+        sess = add_session(update, 'bulk_choose_port', sess)
+        await _prompt(update, sess, bulk_help_text(), bulk_mode_markup(sess))
     elif data == 'add:cancel':
-        clear_add_session(chat_id)
-        await q.edit_message_text('已取消添加服务器。', reply_markup=main_menu_markup())
-    elif data == 'addauth:default':
-        defaults = inventory_defaults(load_inventory())
-        add_session(chat_id, auth_kind='default')
-        await q.edit_message_text(
-            f'将沿用默认 SSH 配置测试登录：\n<code>{safe(defaults.get("user"))}@服务器:{safe(defaults.get("port"))}</code>\n密钥：<code>{safe(defaults.get("key"))}</code>',
-            parse_mode=ParseMode.HTML,
-        )
-        await finish_single_add(update, context, ADD_SESSIONS[chat_id])
+        clear_add_session(update)
+        await q.edit_message_text('已取消本次操作。', reply_markup=main_menu_markup())
+    elif data == 'add:confirm':
+        await _apply_edit(update, sess, sess['patch'])
+    elif data in ('addauth:default', 'addauth:skip'):
+        sess['auth_kind'] = 'default' if data == 'addauth:default' else None
+        await finish_single_add(update, context, sess)
     elif data == 'addauth:keypath':
-        add_session(chat_id, step='single_key_path')
-        await q.edit_message_text('请发送已有 SSH 私钥路径，例如：\n<code>/data/keys/id_ed25519</code>\n\n适合新服务器继续使用以前同一把密钥。', parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
-    elif data == 'addauth:key':
-        add_session(chat_id, step='single_key_text')
-        await q.edit_message_text('请直接发送 SSH 私钥文本，或以文件形式上传私钥。\n\n需要包含 SSH 私钥的 BEGIN/END 头尾标记。', parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
-    elif data == 'addauth:password':
-        add_session(chat_id, step='single_password')
-        await q.edit_message_text('请发送这台服务器的 SSH 密码。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
-    elif data == 'addauth:skip':
-        add_session(chat_id, auth_kind=None)
-        await finish_single_add(update, context, ADD_SESSIONS[chat_id])
+        sess = add_session(update, 'single_key_path', sess)
+        await _prompt(update, sess, '请发送已有 SSH 私钥路径，例如 <code>/data/keys/id_ed25519</code>。')
+    elif data in ('addauth:key', 'bulkauth:key'):
+        step = 'single_key_text' if data == 'addauth:key' else 'bulk_shared_key_text'
+        sess = add_session(update, step, sess)
+        await _prompt(update, sess, '请发送 SSH 私钥文本或上传不超过 128 KiB 的文件，需包含 BEGIN/END 标记。请勿在群聊发送私钥。')
+    elif data in ('addauth:password', 'bulkauth:password'):
+        step = 'single_password' if data == 'addauth:password' else 'bulk_shared_password'
+        sess = add_session(update, step, sess)
+        await _prompt(update, sess, '请发送 SSH 密码。请勿在群聊发送密码。')
     elif data == 'bulkport:same':
-        add_session(chat_id, step='bulk_port')
-        await q.edit_message_text('请输入所有服务器共用的 SSH 端口，例如 <code>22</code> 或 <code>53580</code>。', parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
+        sess = add_session(update, 'bulk_port', sess)
+        await _prompt(update, sess, '请输入所有服务器共用的 SSH 端口（1–65535），例如 <code>22</code>。')
     elif data == 'bulkport:per':
-        add_session(chat_id, same_port=None, step='bulk_auth')
-        await q.edit_message_text('好，每台服务器自己写端口。现在选择认证方式：', reply_markup=bulk_auth_markup())
-    elif data == 'bulkauth:key':
-        add_session(chat_id, step='bulk_shared_key_text')
-        await q.edit_message_text('请发送所有服务器共用的 SSH 私钥文本，或上传私钥文件。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
-    elif data == 'bulkauth:password':
-        add_session(chat_id, step='bulk_shared_password')
-        await q.edit_message_text('请发送所有服务器共用的 SSH 密码。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
-    elif data == 'bulkauth:per':
-        add_session(chat_id, auth_mode='per', step='bulk_lines')
-        await q.edit_message_text(
-            '请发送服务器列表，每行一台：\n\n'
-            '<code>名称 IP 端口 用户 key:/data/keys/a</code>\n'
-            '<code>名称 IP 端口 用户 password:你的密码</code>',
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]])
-        )
-    elif data == 'bulkauth:skip':
-        add_session(chat_id, auth_mode='skip', step='bulk_lines')
-        await q.edit_message_text('请发送服务器列表，每行一台：\n\n<code>名称 IP [端口] [用户]</code>', parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
+        sess = add_session(update, 'bulk_auth', sess, same_port=None)
+        await _prompt(update, sess, '每台服务器分别指定端口。请选择认证方式：', bulk_auth_markup(sess))
+    elif data in ('bulkauth:per', 'bulkauth:skip'):
+        await _bulk_lines_prompt(update, sess, data.split(':')[1])
     elif data == 'noop':
         await q.answer('该功能未启用', show_alert=True)
     elif data == 'act:list':
         await send_or_edit(update, menu_text(), main_menu_markup())
+    elif data.startswith('listpage:'):
+        await send_or_edit(update, menu_text(), main_menu_markup(int(data.split(':')[1])))
+    elif data.startswith('sortpage:'):
+        if not await admin_guard(update): return
+        await send_or_edit(update, '↕️ <b>调整服务器顺序</b>\n\n点击箭头后立即保存。',
+                           server_sort_markup(load_inventory().get('servers', []), int(data.split(':')[1])))
     elif data.startswith('sort:'):
         if not await admin_guard(update): return
         if data == 'sort:stay':
@@ -4912,43 +6037,36 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.edit_message_text(
             '↕️ <b>调整服务器顺序</b>\n\n点击箭头后立即保存。',
             parse_mode=ParseMode.HTML,
-            reply_markup=server_sort_markup(servers),
+            reply_markup=server_sort_markup(servers, 0 if data == 'sort:list' else next(
+                (i//24 for i, entry in enumerate(servers) if server_id(entry) == parts[2]), 0)),
         )
     elif data.startswith('edit:'):
         if not await admin_guard(update): return
         sid = data.split(':', 1)[1]
         s = find_server_by_id(sid)
         if not s:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
+            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=main_menu_markup())
             return
-        cfg = ssh_config(s)
-        await q.edit_message_text(
-            f'✏️ 编辑 <b>{safe(s.get("name"))}</b>\n<code>{safe(cfg.get("user"))}@{safe(cfg.get("host"))}:{safe(cfg.get("port"))}</code>',
-            parse_mode=ParseMode.HTML,
-            reply_markup=edit_markup(s),
-        )
+        sess = add_session(update, 'edit_choose', sid=sid, endpoint=_endpoint(s))
+        await _prompt(update, sess,
+                      f'✏️ 编辑 <b>{safe(s.get("name"))}</b>\n<code>{safe(_endpoint_text(sess["endpoint"]))}</code>',
+                      edit_markup(s, sess))
     elif data.startswith('editfield:'):
-        if not await admin_guard(update): return
-        _p, sid, field = data.split(':', 2)
-        s = find_server_by_id(sid)
-        if not s:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=main_menu_markup())
+        if not _same_target(sess):
+            await _changed(update)
             return
-        add_session(chat_id, step='edit_value', sid=sid, field=field)
-        labels = {'name': '新名称', 'host': '新 IP/域名（可带 :端口）', 'port': '新端口', 'user': '新 SSH 用户名', 'key': '新密钥路径', 'password': '新密码'}
-        await q.edit_message_text(f'请发送{labels.get(field, "新值")}：', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ 取消', callback_data='add:cancel')]]))
+        field = data.rsplit(':', 1)[1]
+        labels = {'name': '新名称', 'host': '新 IP/域名（可带 :端口）',
+                  'port': '新端口（1–65535，发送“默认”恢复继承）', 'user': '新 SSH 用户名（发送“默认”恢复继承）',
+                  'key': '新密钥路径', 'password': '新密码（请勿在群聊发送）'}
+        sess = add_session(update, 'edit_value', sess, field=field)
+        await _prompt(update, sess, f'<code>{safe(_endpoint_text(sess["endpoint"]))}</code>\n请发送{labels[field]}：')
     elif data.startswith('editdefault:'):
-        if not await admin_guard(update): return
-        sid = data.split(':', 1)[1]
-        updated = update_server_by_id(sid, {'ssh': {'auth': 'key', 'key': None}})
-        if not updated:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=main_menu_markup())
-            return
-        await q.edit_message_text(f'已改为沿用默认密钥：<b>{safe(updated.get("name"))}</b>', parse_mode=ParseMode.HTML, reply_markup=server_markup(updated))
+        await _apply_edit(update, sess, {'ssh': {'auth': 'key', 'key': None, 'password': None}})
     elif data.startswith('jobsrv:'):
         sid = data.split(':', 1)[1]
         s = find_server_by_id(sid)
-        if not s:
+        if not s or not sid or str(server_id(s)) != sid:
             await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
             return
         await q.edit_message_text(
@@ -4959,66 +6077,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')],
             ]),
         )
-    elif data.startswith('hist:'):
-        sid = data.split(':', 1)[1]
-        s = find_server_by_id(sid)
-        if not s:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
-            return
-        await q.edit_message_text(
-            history_text(s),
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-            reply_markup=history_markup(s),
-        )
-    elif data.startswith('histd:'):
-        parts = data.split(':', 2)
-        sid = parts[1] if len(parts) > 1 else ''
-        kind = parts[2] if len(parts) > 2 else ''
-        s = find_server_by_id(sid)
-        if not s:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
-            return
-        item = history_item_for(s, kind)
-        can_resend = bool(
-            item
-            and ((item.get('status') == 'done' or kind == 'stream' and item.get('status') == 'inconclusive')
-                 and (latest_media_path(item) or kind in ('nq', 'tcpq'))
-                 or kind in kat_proxy.KINDS and item.get('proxy_report_path'))
-        )
-        if can_resend:
-            sent = await send_history_result(context.bot, q.message.chat_id, s, kind)
-            summary = (
-                f'已重新发送 <b>{safe(KIND_NAME.get(kind, kind))}</b> 最近一次完整结果。'
-                if sent
-                else f'最近一次 <b>{safe(KIND_NAME.get(kind, kind))}</b> 没有可重发的完整结果。'
-            )
-            await q.edit_message_text(
-                summary,
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton('↩️ 返回历史记录', callback_data=f'hist:{sid}')],
-                    [InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')],
-                ]),
-            )
-        else:
-            if item and kind == 'tcpq':
-                detail = (
-                    f"📜 <b>{safe(s.get('name'))} · TCPQuality</b>\n"
-                    f"状态：<b>{safe(item.get('status') or '-')}</b>\n\n"
-                    '最近一次没有可重发的完整官方报告。'
-                )
-            else:
-                detail = history_detail_text(s, kind)
-            await q.edit_message_text(
-                detail,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton('↩️ 返回历史记录', callback_data=f'hist:{sid}')],
-                    [InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')],
-                ]),
-            )
+    elif data.startswith(('hist:', 'histd:', 'histp:', 'histj:', 'histr:')):
+        await _on_history_button(q, context.bot, data)
     elif data.startswith('testssh:'):
         if not await admin_guard(update): return
         sid = data.split(':', 1)[1]
@@ -5070,7 +6130,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text('Kat安装确认已失效，请重新只读检查后确认。')
             return
         s = find_server_by_id(decision['server_id'])
-        if not s or decision['host_hash'] != hashlib.sha256(str(s.get('host')).encode()).hexdigest():
+        if not kat_matches(s, decision):
             KAT_INSTALL_CONFIRMATIONS.pop(token, None)
             await q.edit_message_text('服务器信息已变化，原Kat安装确认失效。')
             return
@@ -5240,27 +6300,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         jid = launch_job(s, 'stream', run_stream_task, context.bot, q.message.chat_id, s, region=region_label, ip_mode='4')
         await bot_task_started_notice(context.bot, q.message.chat_id, s, f'流媒体检测（{safe(region_label)}）', jid is not None)
     elif data.startswith('ntask:'):
+        if not tool_enabled('nexttrace'):
+            await q.edit_message_text('NextTrace 已停用。', reply_markup=main_menu_markup())
+            return
         sid = data.split(':', 1)[1]
         s = find_server_by_id(sid)
         if not s:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
+            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=main_menu_markup())
             return
-        PENDING_NEXTTRACE[q.message.chat_id] = sid
-        await q.edit_message_text(
-            nexttrace_prompt_text(s),
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回操作面板', callback_data=f'srv:{sid}')]])
-        )
-    elif data.startswith('ntrun:'):
-        parts = data.split(':', 2)
-        sid = parts[1]
-        target = parts[2] if len(parts) > 2 else '1.1.1.1'
-        s = find_server_by_id(sid)
-        if not s:
-            await q.edit_message_text('这台服务器不在当前清单里。', reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('↩️ 返回列表', callback_data='act:list')]]))
-            return
-        jid = launch_job(s, 'nexttrace', run_nexttrace_task, context.bot, q.message.chat_id, s, target, target=target)
-        await bot_task_started_notice(context.bot, q.message.chat_id, s, f'NextTrace {safe(target)}', jid is not None)
+        sess = add_session(update, 'nexttrace', sid=sid, endpoint=_endpoint(s))
+        await _prompt(update, sess, nexttrace_prompt_text(s) +
+                      f'\n\n起点：<code>{safe(_endpoint_text(sess["endpoint"]))}</code>（10 分钟内有效）',
+                      _step_markup(sess, [_BACK, _CANCEL]))
+    # No issued menu contains ntrun. session_button rejects these legacy callbacks.
     elif data.startswith('bgp:'):
         sid = data.split(':', 1)[1]
         s = find_server_by_id(sid)
@@ -5277,30 +6329,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         jid = launch_job(s, 'ippure', run_ippure_task, context.bot, q.message.chat_id, s)
         await bot_task_started_notice(context.bot, q.message.chat_id, s, 'IPPure 图任务', jid is not None)
-    elif data.startswith('bgpip:'):
-        ip = data.split(':', 1)[1]
+    elif data.startswith(('bgpip:', 'ippureip:')):
+        action, ip = data.split(':', 1)
         if not is_ipv4(ip):
             await q.answer('无效 IPv4', show_alert=True)
             return
-        pseudo = {'id': ip, 'name': ip, 'host': ip}
-        jid, key = start_job(pseudo, 'bgp')
-        if not jid:
-            await q.answer('这个 IP 的 BGP 图已经在生成了', show_alert=True)
-            return
-        await send_running_notice(context.bot, q.message.chat_id, pseudo, 'BGP 图任务')
-        asyncio.create_task(run_bgp_task(context.bot, q.message.chat_id, pseudo, jid, False))
-    elif data.startswith('ippureip:'):
-        ip = data.split(':', 1)[1]
-        if not is_ipv4(ip):
-            await q.answer('无效 IPv4', show_alert=True)
-            return
-        pseudo = {'id': ip, 'name': ip, 'host': ip}
-        jid, key = start_job(pseudo, 'ippure')
-        if not jid:
-            await q.answer('这个 IP 的 IPPure 图已经在生成了', show_alert=True)
-            return
-        await send_running_notice(context.bot, q.message.chat_id, pseudo, 'IPPure 图任务')
-        asyncio.create_task(run_ippure_task(context.bot, q.message.chat_id, pseudo, jid))
+        pseudo = {'id': f'ip-query:{ip}', 'name': ip, 'host': ip}
+        if action == 'bgpip':
+            jid = launch_job(pseudo, 'bgp', run_bgp_task, context.bot, q.message.chat_id, pseudo, False)
+            label = 'BGP 图任务'
+        else:
+            jid = launch_job(pseudo, 'ippure', run_ippure_task, context.bot, q.message.chat_id, pseudo)
+            label = 'IPPure 图任务'
+        await bot_task_started_notice(context.bot, q.message.chat_id, pseudo, label, jid is not None)
     elif data.startswith('nqask:'):
         sid = data.split(':', 1)[1]
         s = find_server_by_id(sid)
@@ -5367,33 +6408,65 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if not format_server_specs(s.get('specs')):
             await q.edit_message_text(server_detail_text(s) + '\n正在读取配置…', parse_mode=ParseMode.HTML)
+            context.application.create_task(_show_server_details(q, s), update=update)
+            return
         await q.edit_message_text(await server_detail_text_with_specs(s), parse_mode=ParseMode.HTML, reply_markup=server_markup(s))
 
 
+async def _show_server_details(q, server):
+    # Do not put controls for a replacement endpoint under old connection text.
+    before = _endpoint(server)
+    text = await server_detail_text_with_specs(server)
+    current = find_server_by_id(server_id(server))
+    if not current or _endpoint(current) != before or current.get('name') != server.get('name'):
+        await q.edit_message_text('服务器信息已变化，请重新选择。', reply_markup=main_menu_markup())
+        return
+    await q.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=server_markup(current))
+
+
+async def cancel_input_on_command(update, context):
+    if allowed(update):
+        clear_add_session(update)
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    print(f'bot error: {context.error!r}', flush=True)
+    # Never log user text, credentials, transport URLs or the Telegram token.
+    query = getattr(update, 'callback_query', None)
+    stage = 'callback' if query else ('message' if update else 'polling')
+    print(f'bot error: {stage} {type(context.error).__name__}', flush=True)
+    if update and allowed(update) and getattr(update, 'effective_message', None):
+        try:
+            await update.effective_message.reply_text('处理请求时发生错误，请先查看任务状态，或用 /list 重新打开。')
+        except Exception:
+            pass
 
 
-def main():
-    startup_check()
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+def build_application(**bot_options):
+    app = Application.builder().bot(panel_callbacks.PanelBot(BOT_TOKEN, BUTTONS, **bot_options)).post_init(post_init).build()
+    app.add_handler(MessageHandler(filters.COMMAND, cancel_input_on_command), group=-1)
     app.add_handler(CommandHandler(['start', 'help'], start))
     app.add_handler(CommandHandler('version', version_cmd))
     app.add_handler(CommandHandler('list', list_cmd))
     app.add_handler(CommandHandler('status', status_cmd))
     app.add_handler(CommandHandler('addserver', addserver_cmd))
-    app.add_handler(CommandHandler('testssh', testssh_cmd))
-    app.add_handler(CommandHandler('testall', testall_cmd))
+    app.add_handler(CommandHandler('testssh', testssh_cmd, block=False))
+    app.add_handler(CommandHandler('testall', testall_cmd, block=False))
     app.add_handler(CommandHandler('exportconfig', export_config_cmd))
-    app.add_handler(CommandHandler('info', info_cmd))
+    app.add_handler(CommandHandler('info', info_cmd, block=False))
     app.add_handler(CommandHandler('jobs', jobs_cmd))
     app.add_handler(CommandHandler('history', history_cmd))
-    app.add_handler(CommandHandler('ip', ip_cmd))
+    app.add_handler(CommandHandler('ip', ip_cmd, block=False))
     app.add_handler(CommandHandler('nexttrace', nexttrace_cmd))
-    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(CallbackQueryHandler(dispatch_button))
     app.add_handler(MessageHandler(filters.Document.ALL, document_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_panel))
     app.add_error_handler(error_handler)
+    return app
+
+
+def main():
+    startup_check()
+    app = build_application()
     print(f'guko telegram bot started v{GUKO_VERSION}', flush=True)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

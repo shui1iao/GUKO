@@ -66,6 +66,17 @@ class IpqProtocolMenuTest(unittest.IsolatedAsyncioTestCase):
             bot.ipquality_remote_command('invalid')
 
 class IpqCollectorTest(unittest.IsolatedAsyncioTestCase):
+    async def test_default_collector_waits_past_every_report_prefix_and_keeps_real_exit(self):
+        for suffix in ('', 'TE', 'TEST4.', 'TEST4.sv', 'TEST4.svg'):
+            with self.subTest(suffix=suffix):
+                cut = RAW4.index('TEST4.svg') + len(suffix)
+                script = (f'import sys,time; print({RAW4[:cut]!r},end="",flush=True); '
+                          f'time.sleep(.06); print({RAW4[cut:]!r},end=""); print("late failure"); sys.exit(17)')
+                code, output, url = await bot.run_until_report([sys.executable, '-c', script], timeout=5)
+                self.assertEqual((code, url), (17, URL4))
+                self.assertIn('late failure', output)
+                self.assertIn(URL4, output)
+
     async def test_dual_waits_for_second_delayed_report(self):
         self.assertIn('wait_for_exit', __import__('inspect').signature(bot.run_until_report).parameters)
         script = f'import time; print({RAW4!r}, flush=True); time.sleep(.15); print({RAW6!r}, flush=True)'
@@ -107,7 +118,7 @@ class IpqTaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ip_mode', __import__('inspect').signature(bot.run_ip_quality_task).parameters)
         with patch.object(bot, 'run_until_report', AsyncMock(return_value=(code,output,URL4 if URL4 in output else None))) as runner:
             await bot.run_ip_quality_task(self.tg, 1, SERVER, 'ipq-test', mode)
-        self.assertEqual(runner.await_args.kwargs.get('wait_for_exit',False), mode=='46')
+        self.assertIs(runner.await_args.kwargs['wait_for_exit'], True)
         return bot.JOBS['ipq-test']
 
     async def test_both_reports_render_persist_and_replay_without_overwrite(self):
@@ -140,8 +151,36 @@ class IpqTaskTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_one_report_in_dual_mode_is_explicit(self):
         job = await self.run_task(code=1,output=RAW4)
-        self.assertEqual(job['status'],'done')
+        self.assertEqual(job['status'],'failed')
         self.assertIn('仅收到一份',self.tg.send_message.await_args.args[1])
+
+    async def test_confirmed_unavailable_v6_keeps_the_completed_v4_report(self):
+        with patch.object(bot,'update_ipv6_from_output',return_value=(False, 'disabled')):
+            job = await self.run_task(code=1, output='GUKO_IPV6=disabled\n'+RAW4)
+        self.assertEqual((job['status'],job['exit_code']), ('done',1))
+
+    async def test_exit_zero_needs_new_report_evidence_not_a_prefix_or_header(self):
+        for raw in ('GUKO_IPV6=unknown\n', URL4, RAW4[:-4], 'IP质量体检报告\n'+URL4,
+                    'IP质量体检报告\n感谢使用xy系列脚本！', 'failed to download'):
+            with self.subTest(raw=raw):
+                job = await self.run_task(output=raw,mode='4')
+                self.assertEqual((job['status'],job['exit_code']), ('failed',0))
+                self.assertIn('extraction_error',job)
+        self.render.assert_not_awaited()
+
+    async def test_complete_report_followed_by_failed_exit_stays_failed(self):
+        job = await self.run_task(code=17, output=RAW4+'late failure', mode='4')
+        self.assertEqual((job['status'], job['exit_code']), ('failed',17))
+        self.assertEqual(self.render.await_count,1)
+
+    async def test_failed_archive_does_not_prevent_render_or_delivery(self):
+        with patch.object(bot,'persist_result_file',side_effect=OSError('disk full')) as store:
+            job = await self.run_task(output=RAW4,mode='4')
+        self.assertEqual(store.call_args.kwargs['jid'], 'ipq-test')
+        self.assertEqual(job['status'],'done')
+        self.assertIn('artifact_error',job)
+        self.assertNotIn('render_error',job)
+        self.tg.send_photo.assert_awaited_once()
 
     async def test_timeout_keeps_partial_report_and_failed_status(self):
         job = await self.run_task(code=124,output=RAW4+'命令超时')
@@ -166,6 +205,8 @@ class IpqTaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.send_photo.await_count,2)
         self.assertEqual(len(job['media_paths']),2)
         self.assertEqual(job['status'],'done')
+        self.assertNotIn('render_error',job)
+        self.assertIn('delivery_error',job)
 
     async def test_final_delivery_failure_does_not_erase_detection(self):
         self.tg.send_message.side_effect=RuntimeError('telegram unavailable')

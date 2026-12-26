@@ -31,7 +31,7 @@ class CapabilitiesTest(unittest.TestCase):
                     capabilities() + 'extra\n', capabilities().replace(',', ',\n', 1), '\x00secret'):
             with self.subTest(raw=raw), self.assertRaises(k.KatError) as caught:
                 self.check(raw)
-            self.assertEqual(str(caught.exception), k.MANAGE_UNSUPPORTED)
+            self.assertEqual(str(caught.exception), k.CAPABILITY_INVALID)
 
     def test_wrong_api_layout_kind_action_and_flag_types_refuse(self):
         changes = [{'manage_api': v} for v in (0, 2, True, '1', None)]
@@ -60,7 +60,7 @@ class CapabilitiesTest(unittest.TestCase):
             with self.assertRaises(k.KatError): self.check('x' * (k.MAX_CAPABILITIES + 1))
             with self.assertRaises(k.KatError): self.check('水' * k.MAX_CAPABILITIES)
         with self.assertRaises(k.KatError) as caught: self.check('private-password', existing=True)
-        self.assertEqual(str(caught.exception), k.MANAGE_REQUIRED)
+        self.assertEqual(str(caught.exception), k.CAPABILITY_INVALID)
         self.assertNotIn('private-password', str(caught.exception))
 
 
@@ -85,7 +85,8 @@ class ManageShellTest(unittest.TestCase):
         asset = core['binary']['url'].rsplit('/', 1)[1]
         (self.root / asset).write_bytes(self.binary)
         (self.root / (asset + '.sha256')).write_text(core['sha256'] + '  ' + asset + '\n')
-        self.plan = {'layout': 'absent', 'paths': [], 'config_hashes': {}, 'core': None,
+        self.plan = {'legacy': {kind:{'trace':False,'conflict':False} for kind in k.KINDS},
+                     'layout': 'absent', 'paths': [], 'config_hashes': {}, 'core': None,
                      'digest': hashlib.sha256((k.HEAD + 'offline\n' + k.TAIL).encode()).hexdigest()}
         self.shell = 'bad(){ exit 23; }; secure(){ [ -f "$1" ] && [ ! -L "$1" ] || bad; }; discover(){ printf "offline\\n"; };'
 
@@ -100,7 +101,8 @@ class ManageShellTest(unittest.TestCase):
             else:
                 command = k.capabilities_command(*args)
         # Never access a real installed binary, even on a developer's machine.
-        return command.replace('/usr/local/bin/kat', str(self.root / 'existing-kat'))
+        return (command.replace('/usr/local/bin/kat', str(self.root / 'existing-kat'))
+                .replace('/run/guko-kat-install.lock', str(self.root / 'install.lock')))
 
     def run_shell(self, command):
         return subprocess.run(['sh', '-c', command], capture_output=True, text=True, env=self.env, timeout=15)
@@ -138,13 +140,13 @@ class ManageShellTest(unittest.TestCase):
 
     def test_capabilities_changed_since_approval_never_installs(self):
         result = self.run_shell(self.command(install=True, digest='f'*64))
-        self.assertEqual(result.returncode, 65, result.stderr)
+        self.assertEqual(result.returncode, 68, result.stderr)
         self.assertTrue((self.root / 'probed').exists())
         self.assertFalse((self.root / 'installed').exists())
 
     def test_existing_core_never_downloads_and_old_core_fails_safely(self):
         existing = self.root / 'existing-kat'
-        for body, expected in ((self.binary, 0), (b'#!/bin/sh\necho unknown-manage-secret >&2\nexit 1\n', 65)):
+        for body, expected in ((self.binary, 0), (b'#!/bin/sh\necho unknown-manage-secret >&2\nexit 1\n', 66)):
             existing.write_bytes(body); existing.chmod(0o700)
             digest = hashlib.sha256(body).hexdigest()
             source = reuse_source(version='0.8.4', sha256=digest)
@@ -183,8 +185,18 @@ class ManageShellTest(unittest.TestCase):
         (self.root / asset).write_bytes(body)
         (self.root / (asset + '.sha256')).write_text(source['server']['sha256'] + '  ' + asset + '\n')
         result = self.run_shell(self.command(source=source))
-        self.assertEqual(result.returncode, 65)
+        self.assertIn(result.returncode, (66,69))
         self.assertEqual(result.stdout, '')
+        self.assertFalse((self.root / 'installed').exists())
+
+    def test_another_writer_blocks_actual_install_even_across_ssh_aliases(self):
+        import fcntl
+        with (self.root / 'install.lock').open('a') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            command = self.command(install=True)
+            self.assertLess(command.index('flock -n 9'), command.rindex('first=$(discover)'))
+            result = self.run_shell(command)
+        self.assertEqual(result.returncode, 75, result.stderr)
         self.assertFalse((self.root / 'installed').exists())
 
     def test_generated_remote_shell_has_no_python_or_manager_download_or_help_probe(self):

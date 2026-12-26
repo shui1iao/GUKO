@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def load(path):
     tree = ast.parse(path.read_text())
     names = {'run_proxy_tool_task', 'proxy_tool_config', 'proxy_answers',
+             'proxy_endpoint', 'pinned_proxy_server', 'snell_readback', 'proxy_delivery',
              'proxy_extract_config', 'is_proxy_link_line', 'format_proxy_config_html',
              'proxy_menu_text', 'proxy_markup', 'script_command_text', '_script_command_text'}
     nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
@@ -25,7 +26,9 @@ def load(path):
     sys.path.insert(0, str(ROOT))
     import kat_proxy, tool_sources
     from proxy_nodes import remote_command
-    ns = dict(kat_proxy=kat_proxy, tool_sources=tool_sources, remote_command=remote_command, os=os, shlex=shlex, re=re, safe=lambda v: html.escape(str(v)),
+    ns = dict(asyncio=asyncio, preserve_tool_output=lambda *args: None,
+              ssh_config=lambda s: {'host':s.get('host','example.invalid'), 'port':22, 'user':'root'},
+              kat_proxy=kat_proxy, tool_sources=tool_sources, remote_command=remote_command, os=os, shlex=shlex, re=re, safe=lambda v: html.escape(str(v)),
               strip_ansi=lambda s: re.sub(r'\x1b\[[0-9;]*m', '', s), trim_log=lambda s, n=3600: s[:n],
               server_id=lambda s: 'test', ssh_env_for=lambda s: {},
               ssh_args=lambda s, remote, tty=False: remote, ParseMode=types.SimpleNamespace(HTML='HTML'),

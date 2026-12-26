@@ -45,6 +45,8 @@ class ValidatorTest(unittest.TestCase):
             with self.subTest(change=str(change)[:60]),self.assertRaises(ValueError):u.validate_output(json.dumps(d),1)
         for value in ('{','[]','{"format":"guko-unified-v1","format":"guko-unified-v1"}',
                       '{"format":"guko-unified-v1","report":{"x":NaN},"terminal":"x"}',
+                      '{"format":"guko-unified-v1","report":{"selection":{"x":[1e999]}},"terminal":"x"}',
+                      '{"format":"guko-unified-v1","report":{"x":1},"other":-1e999,"terminal":"x"}',
                       '{"format":"guko-unified-v1","report":{"x":"\\ud800"},"terminal":"x"}'):
             with self.assertRaises(ValueError):u.validate_output(value,1)
         for code in (2,124,130,255,True):
@@ -89,7 +91,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                 if render_error:raise RuntimeError('mock renderer')
                 Path(out).write_bytes(b'OFFLINE MOCK PNG')
             jobs={'fixturejob':{'kind':'stream','status':'running','server':'OFFLINE MOCK','server_id':'fixture','started_at':bot.iso_now()}}
-            with patch.dict(bot.JOBS,jobs,clear=True),patch.object(bot,'kind_result_dir',return_value=root),patch.object(bot,'HISTORY_JSON',root/'history.json'),patch.object(bot,'remote_has_ipv4',side_effect=AssertionError('old network probe forbidden'),create=True),patch.object(bot,'regionrestriction_remote_command',side_effect=AssertionError('old RRC forbidden'),create=True),patch.object(u,'remote_run',new=AsyncMock(return_value=(1,raw(name),'mock stderr',None))) as remote,patch.object(bot,'render_ansi_png',side_effect=render):
+            with patch.dict(bot.JOBS,jobs,clear=True),patch.object(bot,'kind_result_dir',return_value=root),patch.object(bot,'HISTORY_JSON',root/'history.json'),patch.object(bot,'remote_has_ipv4',side_effect=AssertionError('old network probe forbidden'),create=True),patch.object(bot,'regionrestriction_remote_command',side_effect=AssertionError('old RRC forbidden'),create=True),patch.object(u,'remote_run',new=AsyncMock(return_value=(1,raw(name),'mock stderr',None))) as remote,patch.object(bot,'render_ansi_png',side_effect=render),patch.object(bot,'send_original_output',new=AsyncMock(return_value=True)) as relay:
                 if artifact_error:
                     with patch.object(bot.shutil,'copy2',side_effect=OSError('mock image storage')):await bot.run_stream_task(api,1,server,'fixturejob')
                 elif storage_error:
@@ -106,10 +108,12 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                 if not render_error and not send_error:
                     caption=api.send_photo.call_args.kwargs['caption'];self.assertIn('CLI原报告',html.unescape(caption));self.assertNotIn('原37',caption)
                 if render_error or send_error:
-                    text=''.join(call.kwargs['text'] if 'text' in call.kwargs else call.args[1] for call in api.send_message.call_args_list)
-                    recovered=''.join(html.unescape(re.search('<pre>(.*?)</pre>',call.args[1],re.S)[1]) for call in api.send_message.call_args_list)
-                    self.assertEqual(recovered,bot.strip_ansi(job['log']))
-                    self.assertGreater(api.send_message.await_count,0)
+                    relay.assert_awaited_once()
+                    self.assertEqual(relay.await_args.args[2],job['log'])
+                    self.assertIn('GUKO对应源',api.send_message.await_args.args[1])
+                    self.assertIn('render_error' if render_error else 'delivery_error',job)
+                else:
+                    relay.assert_not_awaited()
                 if artifact_error or storage_error:self.assertIn('artifact_error',job)
                 self.assertLessEqual(len(job.get('media_paths',[])),1)
                 if job.get('json_path'):
@@ -134,6 +138,22 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(bot.JOBS['cancel']['status'],'cancelled')
                     else:await bot.run_stream_task(api,1,{'id':'fixture'},'cancel');self.assertEqual(bot.JOBS['cancel']['status'],'failed')
                     render.assert_not_awaited();api.send_photo.assert_not_awaited();finish.assert_called_once()
+    async def test_cleanup_error_visible_without_losing_report_or_cancellation(self):
+        for canceled in (False,True):
+            api=SimpleNamespace(send_photo=AsyncMock(),send_message=AsyncMock())
+            error='Unified scoped cleanup failed (TimeoutError)'
+            cancel=asyncio.CancelledError();cancel.supplement_cleanup_error=error
+            remote=AsyncMock(side_effect=cancel if canceled else None,return_value=(0,raw(),'mock',error))
+            job={'kind':'stream','status':'running'}
+            with tempfile.TemporaryDirectory() as tmp,patch.dict(bot.JOBS,{'j':job},clear=True),patch.object(bot,'kind_result_dir',return_value=Path(tmp)),patch.object(bot,'finish_job'),patch.object(u,'remote_run',remote),patch.object(bot,'render_ansi_png',new=AsyncMock(side_effect=RuntimeError('renderer'))),patch.object(bot,'send_original_output',new=AsyncMock(return_value=True)):
+                if canceled:
+                    with self.assertRaises(asyncio.CancelledError):await bot.run_stream_task(api,1,{'id':'fixture'},'j')
+                else:
+                    await bot.run_stream_task(api,1,{'id':'fixture'},'j')
+                    self.assertIn('TimeoutError',api.send_message.await_args.args[1])
+                self.assertEqual(job['cleanup_error'],error)
+                self.assertEqual(job['status'],'cancelled' if canceled else 'done')
+
     async def test_history_store_error_does_not_overwrite_probe_or_leave_running(self):
         with tempfile.TemporaryDirectory() as td:
             api=SimpleNamespace(send_photo=AsyncMock(),send_message=AsyncMock())

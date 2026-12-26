@@ -1,7 +1,7 @@
 name: guko
 services:
   guko-bot:
-    image: ghcr.io/shui1iao/guko:latest
+    image: ${GUKO_IMAGE:-ghcr.io/shui1iao/guko:latest}
     container_name: guko-bot
     network_mode: host
     shm_size: "1gb"
@@ -11,12 +11,18 @@ services:
     init: true
     restart: unless-stopped
     env_file: .env
+    # NEW installs only. Existing installs that mount ./servers.json and
+    # ./history.json keep their own compose file (or use
+    # docker-compose.legacy.example.yml); no migration is required.
     volumes:
-      - ./servers.json:/data/servers.json
-      - ./keys:/data/keys
-      - ./media:/data/media
-      - ./results:/data/results
-      - ./history.json:/data/history.json
-      - ./tmp:/data/tmp
-      # Supply xyBarNQ.ttf locally; the licensed font is not in the image.
-      - ./fonts:/data/fonts:ro
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./fonts
+        target: /data/fonts
+        read_only: true
+        bind:
+          create_host_path: false

@@ -46,10 +46,18 @@ function readInput(input, preserveWhitespace = false) {
   } finally {fs.closeSync(fd);}
 }
 
-function assertTelegramPhoto(width, height, bytes) {
+// Memory/raster safety only. Whether the finished image goes out as a Telegram
+// photo, a scaled photo or a document is decided by the Python delivery layer.
+// Chromium repeats or blanks content beyond 16384 device pixels on one edge;
+// the pixel cap stays below Pillow's decompression-bomb warning threshold.
+const MAX_IMAGE_EDGE = 16384;
+const MAX_IMAGE_PIXELS = 80 * 1000 * 1000;
+const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
+
+function assertRenderLimits(width, height, bytes) {
   if (![width, height, bytes].every(Number.isSafeInteger) || width < 1 || height < 1 || bytes < 1 ||
-      width + height > 10000 || Math.max(width / height, height / width) > 20 || bytes > 10000000) {
-    throw new Error('Rendered report exceeds Telegram photo limits (10 MB, width+height <= 10000, ratio <= 20); no content was cropped');
+      Math.max(width, height) > MAX_IMAGE_EDGE || width * height > MAX_IMAGE_PIXELS || bytes > MAX_IMAGE_BYTES) {
+    throw new Error('Rendered report exceeds safe resource limits (edge 16384 px, 80 MP, 40 MiB); no content was cropped');
   }
 }
 
@@ -242,10 +250,10 @@ async function renderAnsi({input, output, kind}) {
       }
     }
     const box = await page.locator('#capture').boundingBox();
-    assertTelegramPhoto(Math.round(box.width * 2), Math.round(box.height * 2), 1);
+    assertRenderLimits(Math.round(box.width * 2), Math.round(box.height * 2), 1);
     const png = await page.locator('#capture').screenshot({type: 'png', timeout: 15000});
     const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
-    assertTelegramPhoto(width, height, png.length);
+    assertRenderLimits(width, height, png.length);
     // Inspect after screenshot as well: checking classes before screenshot missed a
     // real tall-report repaint bug in the prototype.
     if (JSON.stringify(centeredGeometry) !== JSON.stringify(await page.evaluate(geometry))) throw new Error('Screenshot changed terminal geometry');
@@ -271,7 +279,7 @@ async function renderAnsi({input, output, kind}) {
   }
 }
 
-module.exports = {renderAnsi, parseArgs, readInput, assertTelegramPhoto, buildDocument, themeAdventureTime};
+module.exports = {renderAnsi, parseArgs, readInput, assertRenderLimits, buildDocument, themeAdventureTime};
 if (require.main === module) {
   Promise.resolve().then(() => renderAnsi(parseArgs(process.argv.slice(2)))).then(({text, spans, ...metrics}) => {
     // Log only operational metadata, never private report contents.

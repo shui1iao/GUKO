@@ -17,3 +17,18 @@ __pycache__/
 tests/native-fixture
 dist/
 stream-unified/
+
+# Directory-mounted state, SSH host keys, operator fonts and local development
+/data/
+/fonts/
+/backups/
+.venv/
+node_modules/
+*.pem
+*.key
+*.ttf
+*.woff*
+.env.*
+!.env.example
+ssh_known_hosts*
+local-source.tar.gz

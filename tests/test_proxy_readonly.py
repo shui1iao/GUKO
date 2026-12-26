@@ -96,6 +96,10 @@ echo "install:$*" >> "$AUDIT"
 cat > "$ANSWERS"
 echo 当前配置
 echo fixture-installed
+mkdir -p "$(dirname "$CONFIG")"
+printf '[snell-server]\\nlisten=0.0.0.0:%s\\npsk=fixture-installed\\n' "$(head -1 "$ANSWERS" | grep . || echo 443)" > "$CONFIG"
+printf '#!/bin/sh\\necho snell-server v6.0.0\\n' > "$BINARY"
+chmod 700 "$BINARY"
 ''')
         wrappers = {
             'curl': '''#!/bin/bash
@@ -117,6 +121,7 @@ exit 99
             command = re.sub(r'/usr/local/(?:bin|etc)(?=/|[\"\'])|/(?:usr/)?lib/systemd/system|/etc(?=/|[\"\'])|/root(?=[/;\s])', lambda m: td + m[0], command)
             result = subprocess.run(['sh', '-c', command], capture_output=True, text=True, timeout=10,
                                     env=dict(os.environ, PATH=str(root/'fakebin')+':'+os.environ['PATH'],
+                                             CONFIG=str(config), BINARY=str(binary),
                                              AUDIT=str(audit), MANAGER=str(manager), ANSWERS=str(root/'answers'),
                                              DOWNLOAD_FAIL=str(int(download_fail))))
             return result.returncode, result.stdout + result.stderr

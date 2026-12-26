@@ -55,7 +55,7 @@ def validate_output(raw, code, *, family='4'):
         if not isinstance(doc, dict) or doc.get('format') != FORMAT or not isinstance(doc.get('report'), dict) or not doc['report']:
             raise ValueError('Unsupported or incomplete CLI machine envelope')
         # Reject invalid Unicode even inside untrusted raw report metadata.
-        json.dumps(doc, ensure_ascii=False).encode('utf-8', errors='strict')
+        json.dumps(doc, ensure_ascii=False, allow_nan=False).encode('utf-8', errors='strict')
         terminal = normalize_terminal(doc.get('terminal'))
     except (UnicodeError, RecursionError, json.JSONDecodeError):
         raise ValueError('Invalid CLI JSON/UTF8 envelope') from None
@@ -101,7 +101,11 @@ async def process(args, *, timeout, env=None, payload=None, max_output=MAX_OUTPU
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await proc.wait()
+        # Never stall cancellation on an inherited pipe after killing the group.
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
 
 
 def owned_parent(token):
@@ -205,19 +209,27 @@ async def remote_run(server, ssh_args, ssh_env, *, region="auto", family="4", ru
     finally:
         # Even a dropped SSH channel must have a separate bounded opportunity
         # to stop only this task's verified executable and remove its temp files.
-        task = asyncio.create_task(runner(ssh_args(server, cleanup_command(token), tty=False), timeout=20, env=env, max_output=1024))
+        async def scoped_cleanup():
+            try:
+                args = ssh_args(server, cleanup_command(token), tty=False)
+                status, _, _ = await runner(args, timeout=20, env=env, max_output=1024)
+                if type(status) is int and status == 0:
+                    return None
+                reason = f'exit {status}'
+            except Exception as exc:
+                # TimeoutError() often has no text. Never relay SSH stderr here.
+                reason = type(exc).__name__
+            return f'Unified scoped cleanup failed ({reason}); review {owned_parent(token)}'
+
+        task = asyncio.create_task(scoped_cleanup())
         try:
-            code, _, err = await asyncio.shield(task)
-            if code != 0:
-                cleanup_error = 'Unified scoped cleanup failed; manual review required'
+            cleanup_error = await asyncio.shield(task)
         except asyncio.CancelledError as exc:
             failure = failure or exc
             try:
-                await asyncio.shield(task)
-            except Exception as cleanup:
-                cleanup_error = str(cleanup)
-        except Exception as cleanup:
-            cleanup_error = str(cleanup)
+                cleanup_error = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cleanup_error = f'Unified scoped cleanup failed (cancelled); review {owned_parent(token)}'
     if failure is not None:
         if cleanup_error:
             setattr(failure, 'supplement_cleanup_error', cleanup_error)

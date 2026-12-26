@@ -118,8 +118,8 @@ fi
 def snell_major(raw):
     if not isinstance(raw, str) or len(raw) > 4096 or not raw.endswith('\nGUKO_VERSION_RC:0\n'):
         return None
-    match = re.search(r'(?i)\bv?([1-9][0-9]*)\.[0-9]+\.[0-9]+', raw)
-    return match[1] if match else None
+    matches = re.findall(r'(?i)(?<![\w.])v?([1-9][0-9]*)\.[0-9]+\.[0-9]+(?![\w.])', raw)
+    return matches[0] if len(matches) == 1 else None
 
 
 def port(value):
@@ -134,7 +134,7 @@ def secret(value):
     return value
 
 
-def render_snapshot(kind, host, files, version_output=''):
+def render_snapshot(kind, host, files, version_output='', *, new_install=False, expected_port=''):
     def read(key):
         value = files.get(key)
         if not isinstance(value, str) or not value.strip():
@@ -151,6 +151,11 @@ def render_snapshot(kind, host, files, version_output=''):
             p, password = port(data['listen'].split(',')[0].rsplit(':',1)[1].strip()), secret(data['psk'])
             # The bot fetches only local -v, after the configuration validates.
             major = snell_major(version_output)
+            if new_install:
+                if expected_port and p != port(expected_port):
+                    fail('Snell 新装配置端口与请求不一致；未确认安装成功')
+                if not major:
+                    fail('Snell 新装核心版本不可确认；未确认安装成功')
             output = 'Snell 当前配置\n地址: ' + host + '\n端口: ' + str(p) + '\n密码: ' + password + '\n模式: ' + data.get('mode', 'default') + '\nVPS = snell, ' + address + ', ' + str(p) + ', psk=' + json.dumps(password, ensure_ascii=False)
             if major:
                 output += ', version=' + major
@@ -177,13 +182,12 @@ def remote_command(kind, action, script, answers, host, mode=None, port='', *, s
     if source is None:
         raise ProxyReadError('新安装缺少本次冻结来源，已拒绝安装')
     install = 'printf %b ' + shlex.quote(answers) + ' | bash "$tmp" install'
-    # Only a confirmed-absent node reaches here. Merge installer stderr (curl
-    # progress, prompts, systemd notices) remotely so it keeps its real order
-    # instead of trailing the rendered config; snapshots stay stdout-only.
-    return (command + 'exec 2>&1;\n'
+    # Never interpret installer output (including credentials) as a snapshot.
+    # Reserve exit 20 for the preceding guard, even if the manager returns 20.
+    return (command + 'exec >/dev/null 2>&1;\n'
             'cd /root || exit $?;\n'
             'tmp=$(mktemp /root/guko-' + kind + '.XXXXXX.sh) || exit $?;\n'
             'trap \'rm -f "$tmp"\' EXIT;\n'
             + shell_download(source, '"$tmp"') + '\n'
             'bash -n "$tmp" || exit $?;\n'
-            'echo "GUKO_STATUS:未安装，开始安装";\n' + install + '\n')
+            + install + '\nrc=$?; [ "$rc" -ne 20 ] || exit 21; exit "$rc"\n')

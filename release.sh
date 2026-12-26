@@ -10,9 +10,11 @@ Example:
 
 The script will:
   1. check that the git working tree is clean;
-  2. update version files when they exist;
-  3. prepend CHANGELOG.md;
+  2. update version.txt and the Dockerfile default;
+  3. add the CHANGELOG.md entry, moving any "Unreleased" notes into it;
   4. commit/push main, wait for exact main CI, then tag/push.
+The tag starts release.yml, which builds the image and assets, publishes the
+GitHub Release, and moves the "latest" image tag only after both succeeded.
 Requires gh authentication; never force-push or rewrite an existing release.
 HELP
 }
@@ -51,12 +53,6 @@ root = Path('.')
 if (root / 'version.txt').exists():
     (root / 'version.txt').write_text(version + '\n')
 
-for path in root.glob('*.sh'):
-    text = path.read_text()
-    text = re.sub(r'^(VERSION=")[0-9]+\.[0-9]+\.[0-9]+(".*)$', rf'\g<1>{version}\g<2>', text, flags=re.M)
-    text = re.sub(r'^(SCRIPT_VERSION=")[0-9]+\.[0-9]+\.[0-9]+(".*)$', rf'\g<1>{version}\g<2>', text, flags=re.M)
-    path.write_text(text)
-
 for name in ['package.json', 'package-lock.json']:
     p = root / name
     if p.exists():
@@ -66,36 +62,27 @@ for name in ['package.json', 'package-lock.json']:
             data['packages']['']['version'] = version
         p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
 
-bot = root / 'telegram-bot' / 'bot.py'
-if bot.exists():
-    text = bot.read_text()
-    text = re.sub(r"GUKO_VERSION = os\.environ\.get\('GUKO_VERSION', '[^']+'\)\.strip\(\) or '[^']+'", f"GUKO_VERSION = os.environ.get('GUKO_VERSION', '{version}').strip() or '{version}'", text)
-    bot.write_text(text)
-
 dockerfile = root / 'telegram-bot' / 'Dockerfile'
 if dockerfile.exists():
     text = dockerfile.read_text()
     text = re.sub(r'^ARG GUKO_VERSION=.*$', f'ARG GUKO_VERSION={version}', text, flags=re.M)
     dockerfile.write_text(text)
 
-env = root / '.env.example'
-if env.exists():
-    text = env.read_text()
-    text = re.sub(r'^GUKO_VERSION=.*$', f'GUKO_VERSION={version}', text, flags=re.M)
-    env.write_text(text)
-
 changelog = root / 'CHANGELOG.md'
-entry = f"## [{version}] - {datetime.date.today().isoformat()}\n\n- {notes}\n\n"
-if changelog.exists():
-    text = changelog.read_text()
-    if f'## [{version}]' not in text:
-        if text.startswith('# Changelog\n\n'):
-            text = '# Changelog\n\n' + entry + text[len('# Changelog\n\n'):]
-        else:
-            text = '# Changelog\n\n' + entry + text
-    changelog.write_text(text)
-else:
-    changelog.write_text('# Changelog\n\n' + entry)
+header = '# Changelog\n\n'
+text = changelog.read_text() if changelog.exists() else header
+if f'## [{version}]' not in text:
+    body = text[len(header):] if text.startswith(header) else text
+    # Unreleased notes describe this version now; keep them in its entry.
+    pending = re.match(r'## \[Unreleased\][^\n]*\n(.*?)(?=^## \[|\Z)', body, flags=re.M | re.S)
+    unreleased = ''
+    if pending:
+        body = body[pending.end():]
+        unreleased = pending.group(1).strip()
+    entry = f'## [{version}] - {datetime.date.today().isoformat()}\n\n- {notes}\n'
+    if unreleased:
+        entry += '\n' + unreleased + '\n'
+    changelog.write_text(header + entry + '\n' + body)
 PYHELP
 
 git add -A

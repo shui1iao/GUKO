@@ -1,4 +1,20 @@
-# Check.Place Pillow 绘图
+# 报告图片与字体
+
+GUKO 有三种绘图方式，所需字体不同：
+
+| 图片 | 绘图程序 | 字体 |
+|---|---|---|
+| IP 质量、NodeQuality 分项（ANSI 终端输出） | `render_ansi.js`（Chromium） | `CHECKPLACE_TERMINAL_FONT`，默认 `/data/fonts/xyBarNQ.ttf`；**需自备**，缺失时不生成图片，也不使用替代字体 |
+| 流媒体（ANSI 终端输出） | `render_ansi.js`（Chromium） | 镜像自带 DejaVu Sans Mono |
+| 旧版 Check.Place SVG 报告 | `render_checkplace.py`（Pillow） | 镜像自带 DejaVu / Noto；可选 `CHECKPLACE_GRAPH_FONT` |
+
+`xyBarNQ.ttf` 和 `xyBarMono` 用途不同，不能互相代替。检测结果和原始输出不受图片失败影响。
+
+**尺寸**：`render_ansi.js` 只限制资源用量（单边 16384 像素、8000 万像素、40 MiB），超出时报错，不裁切。能否作为 Telegram 照片发送由发送环节决定：过大时先缩小，仍不合适则作为文件发送原图。
+
+以下内容只针对旧版 SVG 的 Pillow 绘图。
+
+## Check.Place SVG 绘图
 
 保留 GUKO 高对比度 FG/BG 配色及中文双格对齐，不改用浏览器。
 默认网格为 14×28 px、字号 28 px，即源 SVG 的 7px 字宽 / 14px em 的两倍。
@@ -29,7 +45,7 @@ Latin 依据字体 advance 横向适配单格；中文保持双格。字形侧�
 ```yaml
 # 添加到现有 bot 服务，不是独立 compose 文件
 volumes:
-  - /opt/guko/fonts:/data/fonts:ro
+  - ./fonts:/data/fonts:ro
 environment:
   CHECKPLACE_GRAPH_FONT: /data/fonts/xyBarMono.ttf
 ```
@@ -41,12 +57,13 @@ U+2714/U+2718（✔/✘）。缺失字符回退，不能把稀疏字体强行用
 
 ## 本地测试
 
-在具有镜像系统字体和 Python 依赖的环境执行：
+在具有镜像系统字体和依赖的环境执行：
 
 ```sh
+node --test telegram-bot/tests/test_*.js
 python -m unittest discover -s tests -v
 CHECKPLACE_GRAPH_FONT=/private/path/xyBarMono.ttf python -m unittest discover -s tests -v
 ```
 
-前者跳过两项私有原字体像素测试；后者执行全部测试。测试不下载字体，也不运行 bot。
+不设置 `CHECKPLACE_GRAPH_FONT` 时跳过两项私有原字体像素测试。测试不下载字体，也不运行 bot。
 本绘图器处理 Check.Place 固定格式的终端 SVG 子集，不是通用 SVG/CSS 渲染引擎。

@@ -1,4 +1,6 @@
+import ipaddress
 import os
+import re
 import shlex
 from pathlib import Path
 
@@ -8,60 +10,121 @@ DEFAULT_PORT = int(os.environ.get('GUKO_DEFAULT_PORT') or os.environ.get('VPSPIL
 DEFAULT_USER = os.environ.get('GUKO_DEFAULT_USER') or os.environ.get('VPSPILOT_DEFAULT_USER') or os.environ.get('JIAOOPS_DEFAULT_USER', 'root')
 
 
+def ssh_port(value) -> int:
+    if not re.fullmatch(r'[0-9]{1,5}', str(value)) or not 1 <= int(value) <= 65535:
+        raise ValueError('SSH 端口必须在 1–65535 之间')
+    return int(value)
+
+
+def ssh_user(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_.-]*\$?', value):
+        raise ValueError('SSH 用户名无效')
+    return value
+
+
+def ssh_host(value, *, allow_short=False) -> str:
+    if not isinstance(value, str) or not value or len(value) > 254 or '%' in value:
+        raise ValueError('SSH 地址无效')
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        pass
+    domain = value.removesuffix('.')
+    labels = domain.split('.')
+    if (len(domain) > 253 or (not allow_short and len(labels) < 2)
+            or re.fullmatch(r'[0-9.]+', domain)
+            or not all(re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', part)
+                       for part in labels)):
+        raise ValueError('SSH 地址无效')
+    return value
+
+
+def _settings(entry: dict) -> dict:
+    # An explicit null in ssh shadows a legacy flat value (reset to defaults).
+    nested = entry.get('ssh') or {}
+    settings = {k: nested.get(k, entry.get(k)) for k in ('user', 'port', 'key', 'password', 'auth')}
+    if 'auth' not in nested:
+        if nested.get('password'):
+            settings['auth'] = 'password'
+        elif nested.get('key'):
+            settings['auth'] = 'key'
+    return settings
+
+
 def inventory_defaults(inv: dict | None = None) -> dict:
-    inv = inv or {}
-    defaults = inv.get('defaults') or {}
-    ssh = defaults.get('ssh') or defaults
-    return {
-        'user': ssh.get('user') or defaults.get('user') or DEFAULT_USER,
-        'port': ssh.get('port') or defaults.get('port') or DEFAULT_PORT,
-        'key': ssh.get('key') or defaults.get('key') or DEFAULT_KEY,
-        'password': ssh.get('password') or defaults.get('password'),
-        'auth': ssh.get('auth') or defaults.get('auth'),
-    }
+    settings = _settings((inv or {}).get('defaults') or {})
+    settings['user'] = settings['user'] or DEFAULT_USER
+    settings['port'] = ssh_port(DEFAULT_PORT if settings['port'] is None else settings['port'])
+    settings['key'] = settings['key'] or DEFAULT_KEY
+    return settings
 
 
 def resolve_ssh(server: dict, inv: dict | None = None) -> dict:
-    """Resolve SSH settings with compatibility for old flat server entries.
-
-    Supported server formats:
-      {"host":"1.2.3.4", "port":22, "user":"root", "key":"/path/key"}
-      {"host":"1.2.3.4", "ssh":{"port":22, "user":"root", "key":"/path/key"}}
-      {"host":"1.2.3.4", "auth":"password", "password":"secret"}
-      {"host":"1.2.3.4", "ssh":{"auth":"password", "password":"secret"}}
-    """
+    """Resolve nested, legacy flat and inherited settings in that order."""
     defaults = inventory_defaults(inv)
-    ssh = server.get('ssh') or {}
-    explicit_key = ssh.get('key') or server.get('key')
-    cfg = {
-        'host': ssh.get('host') or server.get('host'),
-        'user': ssh.get('user') or server.get('user') or defaults['user'],
-        'port': ssh.get('port') or server.get('port') or defaults['port'],
-        'key': explicit_key or defaults.get('key'),
-        'password': ssh.get('password') or server.get('password') or defaults.get('password'),
-        'auth': ssh.get('auth') or server.get('auth') or defaults.get('auth'),
+    settings = _settings(server)
+    auth = settings['auth']
+    if not auth:
+        if settings['password']:
+            auth = 'password'
+        elif settings['key']:
+            auth = 'key'
+        else:
+            auth = defaults['auth'] or ('password' if defaults['password'] else 'key')
+    if auth not in ('key', 'password'):
+        raise ValueError('未知的 SSH 认证方式')
+    host = (server.get('ssh') or {}).get('host') or server.get('host')
+    key = settings['key'] or defaults['key']
+    password = settings['password'] if settings['password'] is not None else defaults['password']
+    return {
+        'host': host,
+        'user': settings['user'] or defaults['user'],
+        'port': ssh_port(defaults['port'] if settings['port'] is None else settings['port']),
+        'auth': auth,
+        'key': os.path.expanduser(str(key)) if key and auth == 'key' else None,
+        'password': password if auth == 'password' else None,
     }
-    cfg['port'] = int(cfg['port'])
-    if not cfg['auth']:
-        cfg['auth'] = 'password' if cfg.get('password') else 'key'
-    if cfg['auth'] == 'password' and not explicit_key:
-        cfg['key'] = None
-    if cfg.get('key'):
-        cfg['key'] = os.path.expanduser(str(cfg['key']))
-    return cfg
 
 
-def _base_ssh_options(cfg: dict, *, tty=False, batch=True) -> list[str]:
+def known_hosts_path() -> Path:
+    # Share the existing persistent BGP relay trust store (mounted TMP_DIR).
+    data = Path(os.environ.get('DATA_DIR', '/data'))
+    return Path(os.environ.get('TMP_DIR', data / 'tmp')) / 'ssh_known_hosts'
+
+
+def prepare_known_hosts():
+    path = known_hosts_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+
+
+def _base_ssh_options(cfg: dict, *, tty=False, scp=False) -> list[str]:
+    ssh_host(cfg['host'], allow_short=True)
+    ssh_user(cfg['user'])
+    password = cfg['auth'] == 'password'
+    if password and not cfg['password']:
+        raise ValueError('缺少 SSH 密码')
+    # Check pre-existing OpenSSH records too; new pins go to the first file.
+    path = str(known_hosts_path().absolute())
+    if any(c in path for c in '\n\r"\\%'):
+        raise ValueError('无效的 SSH known_hosts 路径')
+    known_hosts = f'"{path}"' if ' ' in path else path
     args = [
-        '-o', f"BatchMode={'yes' if batch else 'no'}",
+        '-o', f"BatchMode={'no' if password else 'yes'}",
         '-o', 'ConnectTimeout=10',
         '-o', 'ServerAliveInterval=30',
         '-o', 'ServerAliveCountMax=6',
         '-o', 'StrictHostKeyChecking=accept-new',
-        '-p', str(cfg['port']),
+        '-o', f'UserKnownHostsFile={known_hosts} ~/.ssh/known_hosts ~/.ssh/known_hosts2',
+        '-P' if scp else '-p', str(cfg['port']),
     ]
-    if cfg.get('key'):
-        args += ['-i', str(cfg['key'])]
+    if password:
+        args += ['-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive']
+    else:
+        args += ['-o', 'PreferredAuthentications=publickey']
+        if cfg['key']:
+            args += ['-o', 'IdentitiesOnly=yes', '-i', cfg['key']]
     if tty:
         args.append('-tt')
     return args
@@ -69,44 +132,25 @@ def _base_ssh_options(cfg: dict, *, tty=False, batch=True) -> list[str]:
 
 def ssh_args(server: dict, remote: str, *, tty=False, inv: dict | None = None) -> list[str]:
     cfg = resolve_ssh(server, inv)
-    if not cfg.get('host'):
-        raise ValueError('missing ssh host')
-    batch = not (cfg.get('auth') == 'password' and cfg.get('password'))
-    args = ['ssh'] + _base_ssh_options(cfg, tty=tty, batch=batch)
-    if str(cfg['user']).startswith('-') or str(cfg['host']).startswith('-'):
-        raise ValueError('invalid ssh target')
+    args = ['ssh'] + _base_ssh_options(cfg, tty=tty)
     args += ['--', f"{cfg['user']}@{cfg['host']}", remote]
-    if cfg.get('auth') == 'password' and cfg.get('password'):
-        return ['sshpass', '-e'] + args
-    return args
+    return ['sshpass', '-e'] + args if cfg['auth'] == 'password' else args
 
 
 def scp_from_args(server: dict, remote_path: str, local_path: str, *, inv: dict | None = None) -> list[str]:
     cfg = resolve_ssh(server, inv)
-    if not cfg.get('host'):
-        raise ValueError('missing ssh host')
-    batch = not (cfg.get('auth') == 'password' and cfg.get('password'))
-    args = [
-        'scp',
-        '-o', f"BatchMode={'yes' if batch else 'no'}",
-        '-o', 'ConnectTimeout=10',
-        '-o', 'StrictHostKeyChecking=accept-new',
-        '-P', str(cfg['port']),
-    ]
-    if cfg.get('key'):
-        args += ['-i', str(cfg['key'])]
-    if str(cfg['user']).startswith('-') or str(cfg['host']).startswith('-'):
-        raise ValueError('invalid scp target')
-    args += ['--', f"{cfg['user']}@{cfg['host']}:{remote_path}", local_path]
-    if cfg.get('auth') == 'password' and cfg.get('password'):
-        return ['sshpass', '-e'] + args
-    return args
+    args = ['scp'] + _base_ssh_options(cfg, scp=True)
+    host = f"[{cfg['host']}]" if ':' in cfg['host'] else cfg['host']
+    args += ['--', f"{cfg['user']}@{host}:{remote_path}", local_path]
+    return ['sshpass', '-e'] + args if cfg['auth'] == 'password' else args
 
 
 def ssh_display(server: dict, inv: dict | None = None) -> str:
     cfg = resolve_ssh(server, inv)
-    auth = 'password' if cfg.get('auth') == 'password' else 'key'
-    return f"{cfg.get('user')}@{cfg.get('host')}:{cfg.get('port')} ({auth})"
+    host = cfg['host'] or '<no-host>'
+    if ':' in host:
+        host = f'[{host}]'
+    return f"{cfg['user']}@{host}:{cfg['port']} ({cfg['auth']})"
 
 
 def shell_join(args: list[str]) -> str:

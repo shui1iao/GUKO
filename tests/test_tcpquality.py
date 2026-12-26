@@ -77,6 +77,7 @@ class TcpQualityHelpersTest(unittest.TestCase):
             "https://tcpquality.ibsgss.uk/r/CWzOTTDR6-",
         )
         self.assertIsNone(bot.tcpquality_url("https://example.com/r/CWzOTTDR6-"))
+        self.assertIsNone(bot.tcpquality_url("https://tcpquality.ibsgss.uk/r/CWzOTTDR6-too-long"))
         self.assertEqual(
             bot.validated_tcpquality_url("https://tcpquality.ibsgss.uk/r/CWzOTTDR6-"),
             "https://tcpquality.ibsgss.uk/r/CWzOTTDR6-",
@@ -208,6 +209,38 @@ class FakeBot:
         if self.fail_photo:
             raise RuntimeError("telegram photo delivery failed")
         self.photos.append((chat_id, photo.read(), kwargs))
+
+
+class TcpStagesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_archive_and_photo_failure_both_recorded_without_erasing_execution(self):
+        api = FakeBot(fail_photo=True)
+        report = 'https://tcpquality.ibsgss.uk/r/CWzOTTDR6-'
+        job = {'kind': 'tcpq', 'status': 'running'}
+        with tempfile.TemporaryDirectory() as td, patch.dict(bot.JOBS, {'j': job}), \
+                patch.object(bot, 'RESULTS_DIR', Path(td)), patch.object(bot, 'finish_job'), \
+                patch.object(bot, 'run_subprocess', AsyncMock(return_value=(0, report))), \
+                patch.object(bot, 'urlopen_tcpquality', _fake_urlopen(_tiny_png_bytes(), 'image/png')), \
+                patch.object(bot, 'persist_result_file', side_effect=OSError('disk full')) as save:
+            await bot.run_tcpquality_task(api, 1, {'id': 'fixture', 'host': 'test.invalid'}, 'j')
+            self.assertEqual((job['status'],job['exit_code']),('done',0))
+            self.assertIn('artifact_error', job)
+            self.assertIn('delivery_error', job)
+            self.assertNotIn('render_error', job)
+            self.assertIn(report, api.messages[-1][1])
+            self.assertEqual(save.call_args.kwargs['jid'], 'j')
+            self.assertFalse(Path(save.call_args.args[2]).exists())
+
+    async def test_timeout_not_promoted_by_an_earlier_report(self):
+        report = 'https://tcpquality.ibsgss.uk/r/CWzOTTDR6-'
+        job = {'kind': 'tcpq', 'status': 'running'}
+        with tempfile.TemporaryDirectory() as td, patch.dict(bot.JOBS, {'j': job}), \
+                patch.object(bot, 'RESULTS_DIR', Path(td)), patch.object(bot, 'finish_job'), \
+                patch.object(bot, 'run_subprocess', AsyncMock(return_value=(124, report))), \
+                patch.object(bot, 'fetch_tcpquality_png', AsyncMock(side_effect=RuntimeError('offline'))):
+            await bot.run_tcpquality_task(FakeBot(), 1, {'id': 'fixture', 'host': 'test.invalid'}, 'j')
+            self.assertEqual((job['status'],job['exit_code']),('failed',124))
+            self.assertEqual(job['report_url'],report)
+            self.assertIn('render_error',job)
 
 
 class TcpQualityExecutionTest(unittest.TestCase):

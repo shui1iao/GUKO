@@ -46,11 +46,16 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.stack.enter_context(patch.dict(bot.JOBS,{'job':{}},clear=True))
         self.stack.enter_context(patch.dict(bot.KAT_INSTALL_CONFIRMATIONS,{},clear=True))
         self.stack.enter_context(patch.object(bot,'finish_job'))
+        self.inventory = {'defaults': {'ssh': {'user':'root', 'port':22}}, 'servers':[SERVER]}
+        self.stack.enter_context(patch.object(bot,'load_inventory',return_value=self.inventory))
+        self.lookup = self.stack.enter_context(patch.object(bot,'find_server_by_id',return_value=SERVER))
+        self.stack.enter_context(patch.dict(os.environ, {'GUKO_SS_DEFAULT_PORT':'','GUKO_ANYTLS_DEFAULT_PORT':''}))
         self.stack.enter_context(patch.object(bot,'kind_result_dir',return_value=Path(self.temp.name)))
     async def asyncTearDown(self):self.stack.close();self.temp.cleanup()
-    async def ticket(self,kind='ss'):
-        await bot.offer_kat_install(self.api,7,SERVER,kind,11)
-        return next(iter(bot.KAT_INSTALL_CONFIRMATIONS))
+    async def ticket(self,kind='ss',plan=None,server=SERVER):
+        await bot.offer_kat_install(self.api,7,server,kind,11,
+            binding=bot.kat_binding(server,kind),plan=plan or absent(kind)[0])
+        return next(reversed(bot.KAT_INSTALL_CONFIRMATIONS))
     async def test_existing_read_never_resolves_or_executes_installer(self):
         with patch.object(bot,'read_kat_snapshot',AsyncMock(return_value=state())),patch.object(bot,'resolve_tool',AsyncMock()) as resolve,patch.object(bot,'kat_transport',AsyncMock()) as remote:
             await bot.run_kat_task(self.api,7,SERVER,'job','anytls','view',11,None)
@@ -133,19 +138,19 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         async def resolve(jid, resolver, core):
             bot.JOBS[jid]['tool_source'] = bot.tool_sources.kat_install_source(core)
             return bot.JOBS[jid]['tool_source']
-        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior)])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot.tool_sources, 'fetch', side_effect=AssertionError('Existing core must not download')), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (1, 'unknown command manage: private-data')])) as remote:
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[prior, copy.deepcopy(prior)])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot.tool_sources, 'fetch', side_effect=AssertionError('Existing core must not download')), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (66, 'unknown command manage: private-data')])) as remote:
             await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
         self.assertEqual(remote.await_count, 2)
         self.assertNotIn('curl -', remote.await_args_list[1].args[1])
         self.assertNotIn('private-data', bot.JOBS['job']['log'])
-        self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_REQUIRED)
+        self.assertEqual(bot.JOBS['job']['log'], k.SETUP_ERRORS[66])
         self.assertEqual(bot.JOBS['job']['status'], 'failed')
 
     async def test_latest_084_without_manage_refuses_safely_after_download_probe(self):
-        token = await self.ticket(); meta = new_source(version='0.8.4')
+        token = await self.ticket(plan=clean()[0]); meta = new_source(version='0.8.4')
         async def resolve(jid, *args):
             bot.JOBS[jid]['tool_source'] = meta; return meta
-        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[clean(), clean()])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (1, 'unknown command: manage private-data')])) as remote:
+        with patch.object(bot, 'read_kat_snapshot', AsyncMock(side_effect=[clean(), clean()])), patch.object(bot, 'resolve_tool', side_effect=resolve), patch.object(bot, 'kat_transport', AsyncMock(side_effect=[(0, 'GUKO_KAT_PREFLIGHT_OK'), (66, 'unknown command: manage private-data')])) as remote:
             await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
         self.assertEqual(remote.await_count, 2)
         probe = remote.await_args_list[1].args[1]
@@ -153,11 +158,11 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('sha256sum -c -', probe)
         self.assertIn('"$binary" manage capabilities', probe)
         self.assertNotIn('manage install', probe)
-        self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_UNSUPPORTED)
+        self.assertEqual(bot.JOBS['job']['log'], k.SETUP_ERRORS[66])
         self.assertEqual(bot.JOBS['job']['status'], 'failed')
 
     async def test_missing_core_uses_frozen_download_and_capability_approved_install(self):
-        token = await self.ticket(); meta = new_source()
+        token = await self.ticket(plan=clean()[0]); meta = new_source()
         # A clean-host installer adds just the selected inbound.
         plan, packet, _ = consolidated_fixture([named_inbound('ss')])
         post = plan, k.parse_nodes('ss', plan, frame(packet))
@@ -183,7 +188,7 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
                 await bot.run_kat_task(self.api, 7, SERVER, 'job', 'ss', 'kat-confirmed', 11, token)
             self.assertEqual(remote.await_count, 2)
             self.assertEqual(bot.JOBS['job']['status'], 'failed')
-            self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_REQUIRED)
+            self.assertEqual(bot.JOBS['job']['log'], k.MANAGE_REQUIRED if answer.startswith('{') else k.CAPABILITY_INVALID)
 
     async def test_auto_named_readback_is_refused_and_never_claimed_success(self):
         for kind in k.KINDS:
@@ -214,10 +219,10 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         for kind in k.KINDS:
             with self.subTest(kind=kind):
                 bot.JOBS['job'] = {}
-                token = await self.ticket(kind)
                 entries = [named_inbound(kind, kind + '-taipei101', 9443)]
                 before, packet, _ = consolidated_fixture(entries)
                 prior = before, k.parse_nodes(kind, before, frame(packet))
+                token = await self.ticket(kind, before)
                 after, packet, _ = consolidated_fixture(entries + [named_inbound(kind)])
                 post = after, k.parse_nodes(kind, after, frame(packet))
                 async def resolve(jid, *args):
@@ -254,6 +259,108 @@ class KatTaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('changed-secret', bot.JOBS['job']['log'])
 
 
+    async def test_offer_binds_resolved_target_and_invalidates_nested_or_default_changes(self):
+        nested = dict(SERVER, ssh={'host':'nested.invalid', 'port':2201, 'user':'ops'})
+        self.lookup.return_value = nested
+        token = await self.ticket(server=nested)
+        self.assertIn('ops@nested.invalid:2201', self.api.send_message.await_args.args[1])
+        decision = bot.KAT_INSTALL_CONFIRMATIONS[token]
+        self.assertNotIn('test/@secret', str(decision))
+        for field, value in [('host','changed.invalid'),('port',2202),('user','other')]:
+            self.assertFalse(bot.kat_matches(dict(nested, ssh=dict(nested['ssh'], **{field:value})), decision))
+        self.lookup.return_value = SERVER
+        with patch.object(bot,'read_kat_snapshot',AsyncMock()) as read:
+            await bot.run_kat_task(self.api,7,nested,'job','ss','kat-confirmed',11,token)
+            read.assert_not_awaited()
+            token = await self.ticket()
+            self.inventory['defaults']['ssh']['port'] = 2222
+            await bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token)
+            read.assert_not_awaited()
+        self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
+
+    async def test_snapshot_change_between_offer_and_execution_stops_before_probe(self):
+        for field in ('digest','config_hashes'):
+            token = await self.ticket()
+            prior = absent()
+            prior[0][field] = 'b'*64 if field == 'digest' else {k.CONFIG:'c'*64}
+            with patch.object(bot,'read_kat_snapshot',AsyncMock(return_value=prior)), patch.object(bot,'kat_transport',AsyncMock()) as remote:
+                await bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token)
+            remote.assert_not_awaited()
+            self.assertIn('初次快照', bot.JOBS['job']['log'])
+
+    async def test_unknown_transport_has_one_bounded_readback_no_second_install(self):
+        for error, post in [(asyncio.TimeoutError(), state('ss')), (OSError('private-data'), asyncio.TimeoutError()),
+                            ((124, 'GUKO_KAT_INSTALL_RC:124\n'), state('ss')), ((255,''), state('ss'))]:
+            bot.JOBS['job'] = {}
+            token = await self.ticket()
+            async def resolve(jid, *args):
+                bot.JOBS[jid]['tool_source'] = source()
+                return bot.JOBS[jid]['tool_source']
+            responses = [(0,'GUKO_KAT_PREFLIGHT_OK'),(0,capabilities()),error]
+            with patch.object(bot,'resolve_tool',side_effect=resolve), patch.object(bot,'read_kat_snapshot',AsyncMock(side_effect=[absent(),absent(),post])) as read, patch.object(bot,'kat_transport',AsyncMock(side_effect=responses)) as remote:
+                await bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token)
+            self.assertEqual(read.await_count,3)
+            self.assertEqual(remote.await_count,3)
+            self.assertGreater(remote.await_args.kwargs['timeout'], 2*180 + 15 + 1500)
+            self.assertFalse(bot.KAT_INSTALL_CONFIRMATIONS)
+            job = bot.JOBS['job']
+            self.assertEqual(job['status'],'failed')
+            self.assertIn('结果未知',job['log'])
+            self.assertNotIn('private-data',str(job))
+            self.assertEqual(job['tool_source']['verification'], 'unconfirmed' if isinstance(post,Exception) else 'configuration verified')
+
+    async def test_shared_endpoint_lock_serializes_and_rechecks_after_waiting(self):
+        token = await self.ticket('ss',clean()[0])
+        second = await self.ticket('anytls',clean()[0])
+        bot.JOBS['other'] = {}
+        entered, release = asyncio.Event(), asyncio.Event()
+        reads = []
+        async def read(s, kind):
+            reads.append(kind)
+            if kind == 'ss':
+                entered.set()
+                await release.wait()
+                raise k.KatError('first stopped')
+            return absent('anytls')  # Changed since the ticket was issued.
+        with patch.object(bot,'read_kat_snapshot',side_effect=read), patch.object(bot,'kat_transport',AsyncMock()) as remote:
+            first = asyncio.create_task(bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token))
+            await asyncio.wait_for(entered.wait(), 2)
+            other = asyncio.create_task(bot.run_kat_task(self.api,7,SERVER,'other','anytls','kat-confirmed',11,second))
+            await asyncio.sleep(0)
+            try:
+                self.assertEqual(reads,['ss'])
+            finally:
+                release.set()
+                await asyncio.gather(first,other)
+        self.assertEqual(reads,['ss','anytls'])
+        self.assertIn('初次快照',bot.JOBS['other']['log'])
+        remote.assert_not_awaited()
+
+    async def test_verified_install_retained_when_archive_and_send_fail(self):
+        token = await self.ticket()
+        self.api.send_message.side_effect = RuntimeError('private-error')
+        async def resolve(jid,*args):
+            bot.JOBS[jid]['tool_source'] = source()
+            return bot.JOBS[jid]['tool_source']
+        responses = [(0,'GUKO_KAT_PREFLIGHT_OK'), (0,capabilities()), (0,'GUKO_KAT_INSTALL_RC:0\n')]
+        with patch.object(bot,'kind_result_dir',side_effect=OSError()), patch.object(bot,'resolve_tool',side_effect=resolve), patch.object(bot,'read_kat_snapshot',AsyncMock(side_effect=[absent(),absent(),state('ss')])), patch.object(bot,'kat_transport',AsyncMock(side_effect=responses)) as remote:
+            await bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token)
+        job = bot.JOBS['job']
+        self.assertEqual(job['status'],'done')
+        self.assertIn('delivery_error',job)
+        self.assertIn('artifact_error',job)
+        self.assertNotIn('private-error',str(job))
+        self.assertEqual(remote.await_count,3)
+
+    async def test_probe_failures_do_not_misreport_an_old_kernel(self):
+        for rc in (23,65,66,67,77):
+            token = await self.ticket()
+            with patch.object(bot,'read_kat_snapshot',AsyncMock(return_value=absent())), patch.object(bot,'resolve_tool',AsyncMock(return_value=source())), patch.object(bot,'kat_transport',AsyncMock(side_effect=[(0,'GUKO_KAT_PREFLIGHT_OK'),(rc,'private')])) as remote:
+                await bot.run_kat_task(self.api,7,SERVER,'job','ss','kat-confirmed',11,token)
+            self.assertEqual(bot.JOBS['job']['log'], k.SETUP_ERRORS[rc])
+            self.assertEqual(remote.await_count,2)
+
+
 class KatSentinelShellTest(unittest.TestCase):
     def test_final_snapshot_guard_runs_before_any_download(self):
         p,_=absent();p['digest']='0'*64
@@ -268,15 +375,16 @@ class KatSentinelShellTest(unittest.TestCase):
         shell='bad(){ exit 23; }; command(){ [ "$2" != curl ]; };'
         with patch.object(k,'SHELL',shell):cmd=k.preflight_command()
         result=subprocess.run(['sh','-c',cmd],capture_output=True,text=True)
-        self.assertEqual(result.returncode,23);self.assertNotIn('PREFLIGHT_OK',result.stdout)
+        self.assertEqual(result.returncode,78);self.assertNotIn('PREFLIGHT_OK',result.stdout)
         for forbidden in ('apt-get','apk add','pip install'):self.assertNotIn(forbidden,cmd)
-    def test_kernel_threads_only_are_skipped_unreadable_userspace_is_error(self):
+    def test_zombie_and_kernel_threads_skipped_but_unreadable_userspace_is_error(self):
         start=k.SHELL.index('  exe=$(readlink');end=k.SHELL.index('  case "$exe"',start)
         snippet=k.SHELL[start:end]
         with tempfile.TemporaryDirectory() as td:
             p=Path(td)
-            for flags,expected in ((2097152,0),(0,23)):
-                (p/'stat').write_text('9 (offline kernel name) S 1 1 1 0 0 '+str(flags)+' 0\n')
+            for state, flags, threads, expected in (('S',2097152,1,0),('S',0,1,23),('Z',0,1,0),('Z',0,2,23)):
+                # After comm: state is $1, flags $7 and num_threads $18.
+                (p/'stat').write_text('9 (offline )\nweird name) '+state+' 1 1 1 0 0 '+str(flags)+' 0'*10+' '+str(threads)+' 0\n')
                 script='bad(){ exit 23; }; readlink(){ return 1; }; for proc in "$1"; do\n'+snippet+'\nexit 99; done'
                 result=subprocess.run(['sh','-c',script,'test',td],capture_output=True,text=True)
                 self.assertEqual(result.returncode,expected)

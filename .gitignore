@@ -19,3 +19,17 @@ dist/
 
 # Historical private-overlay generated source; never recurse into releases
 local-source.tar.gz
+
+# Directory-mounted state, SSH host keys, operator fonts and local development
+/data/
+/fonts/
+/backups/
+.venv/
+node_modules/
+*.pem
+*.key
+*.ttf
+*.woff*
+.env.*
+!.env.example
+ssh_known_hosts*

@@ -356,7 +356,8 @@ class InventoryAndAuthTest(unittest.TestCase):
 
     def test_single_bulk_update_delete_lifecycle(self):
         single = bot.build_server_item("One", "192.0.2.10", "root", 53580, "key", key="/data/keys/a")
-        saved, action = bot.upsert_server(single)
+        with patch.object(bot, 'geolocate_host', return_value=None):
+            saved, action = bot.upsert_server(single)
         self.assertEqual(action, "added")
         sid = str(bot.server_id(saved))
         updated = bot.update_server_by_id(sid, {"name": "Renamed", "ssh": {"user": "admin"}})
@@ -368,7 +369,7 @@ class InventoryAndAuthTest(unittest.TestCase):
 
     def test_bulk_parser_covers_shared_and_per_server_auth(self):
         items, errors = bot.parse_bulk_lines(
-            'A 192.0.2.10 root\nB example.com:53580 admin',
+            'A 192.0.2.10 root\nB example.com admin',
             same_port=22,
             auth_mode="password",
             shared_auth="secret",

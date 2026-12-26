@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 from unittest.mock import patch
 import zipfile
 import tool_sources as t
@@ -46,6 +47,74 @@ class FrozenSourceTest(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.env=patch.dict(os.environ,TMP_DIR=self.temp.name);self.env.start()
     def tearDown(self):self.env.stop();self.temp.cleanup()
+    def http_error(self, code, **headers):
+        return t.urllib.error.HTTPError('https://api.github.com/x', code, 'x', {k.replace('_', '-'): v for k, v in headers.items()}, None)
+
+    def test_exhausted_api_quota_reads_the_same_commit_over_git(self):
+        A, B, C = 'a'*40, 'b'*40, 'c'*40
+        refs = ('001e# service=git-upload-pack\n0000' + f'00f0{A} HEAD\0multi_ack symref=HEAD:refs/heads/main\n003d{A} refs/heads/main\n'
+                f'003d{B} refs/heads/both\n003d{B} refs/tags/both\n003d{C} refs/tags/v2\n0040{B} refs/tags/v2^{{}}\n003d{C} refs/tags/v1\n0000').encode()
+        def get(url, *args, **kwargs):
+            if url.startswith('https://api.github.com/'):
+                raise t.RateLimitError('quota')
+            if url.endswith('/info/refs?service=git-upload-pack'):
+                return refs, url
+            if url.endswith('/releases/latest'):
+                return b'<html>', url.replace('/latest', '/tag/v2')
+            return b'#!/bin/sh\n:\n', url
+        with patch.object(t, 'fetch', side_effect=get):
+            self.assertEqual([t.commit_for('o/r', x) for x in ('main', 'v2', 'v1')], [A, B, C])
+            for ref in ('both', 'missing', 'v2^{}x'):
+                with self.assertRaises(t.SourceError):
+                    t.commit_for('o/r', ref)
+            source = t.tcp_source()
+            self.assertEqual((source['version'], source['commit']), ('v2', B))
+            self.assertIn(B, source['files']['runTcpQuality.sh']['url'])
+            # These need the API's asset digests, so they stop with the reason.
+            for resolver in (lambda: t.nexttrace_source('x86_64'), lambda: t.stream_source('amd64')):
+                with self.assertRaises(t.RateLimitError):
+                    resolver()
+
+    def test_every_tool_retries_only_the_failed_get(self):
+        for kind in ('nq', 'ipq', 'snell'):
+            entry, repo, filename = t.ENTRIES[kind]
+            fixed = f'https://raw.githubusercontent.com/{repo}/{SHA}/{filename}'
+            attempts = []
+            def once(url, limit, *, hosts):
+                attempts.append(url)
+                if url == fixed and attempts.count(fixed) < 3:
+                    try:
+                        raise self.http_error(503)
+                    except t.urllib.error.HTTPError:
+                        raise t.SourceError('unavailable') from None
+                return b'#!/bin/bash\necho ok\n', url if url == fixed else fixed.replace(SHA, 'main')
+            with self.subTest(kind=kind), patch.object(t, '_fetch_once', side_effect=once), \
+                    patch.object(t, 'commit_for', return_value=SHA), patch.object(t.time, 'sleep') as delay:
+                self.assertEqual(t.script_source(kind)['commit'], SHA)
+                self.assertEqual(attempts, [entry, fixed, fixed, fixed])
+                self.assertEqual([c.args[0] for c in delay.call_args_list], [1, 2])
+
+    def test_transient_errors_are_retried_and_others_explained(self):
+        import socket, ssl, http.client
+        U = t.urllib.error.URLError
+        cases = [(self.http_error(502), 5, 'HTTP 502'), (self.http_error(521), 5, 'HTTP 521'),
+                 (self.http_error(403, Retry_After='2'), 5, 'HTTP 403'),
+                 (self.http_error(503, Retry_After='600'), 1, 'HTTP 503'),
+                 (self.http_error(403, X_RateLimit_Remaining='0'), 1, '限额已用完.*60 分钟'), (self.http_error(404), 1, 'HTTP 404'),
+                 (U(socket.gaierror(socket.EAI_AGAIN, 'x')), 5, '域名解析'), (U(socket.gaierror(socket.EAI_NONAME, 'x')), 1, '域名解析'),
+                 (U(ssl.SSLEOFError()), 5, '连接中断'), (U(ssl.SSLCertVerificationError()), 1, '证书'),
+                 (http.client.RemoteDisconnected(), 5, '连接中断'), (TimeoutError(), 5, '连接中断')]
+        for error, count, text in cases:
+            opener = unittest.mock.Mock(); opener.open.side_effect = error
+            with self.subTest(error=repr(error)), patch.object(t.urllib.request, 'build_opener', return_value=opener), patch.object(t.time, 'sleep'):
+                with self.assertRaisesRegex(t.SourceError, text):
+                    t.fetch('https://api.github.com/secret-path')
+                self.assertEqual(opener.open.call_count, count)
+        with patch.object(t, '_fetch_once', side_effect=t.CloudflareChallengeError('cf')) as once:
+            with self.assertRaises(t.CloudflareChallengeError):
+                t.fetch('https://api.github.com/x')
+            once.assert_called_once()
+
     def test_each_task_rechecks_latest_cache_only_saves_bytes_and_failure_never_reuses(self):
         h=OfficialHTTP()
         with patch.object(t,'fetch',side_effect=h.fetch):
@@ -113,19 +182,43 @@ class FrozenSourceTest(unittest.TestCase):
     def test_gb5_cloudflare_challenge_uses_official_cdn_551_with_live_sha256(self):
         archive=b'fake-gb5-tarball'
         cdn_url='https://cdn.geekbench.com/Geekbench-5.5.1-Linux.tar.gz'
-        def fake_fetch(url,*args,**kw):
-            if url=='https://www.geekbench.com/download/legacy/':
-                raise t.CloudflareChallengeError('cf challenge')
-            if url==cdn_url:
-                return archive,cdn_url
-            raise AssertionError(f'unexpected url: {url}')
-        with patch.object(t,'fetch',side_effect=fake_fetch) as fetch:
+        with patch.object(t,'fetch',side_effect=t.CloudflareChallengeError('cf challenge')) as listing, \
+             patch.object(t.urllib.request,'build_opener') as opener:
+            response=opener.return_value.open.return_value.__enter__.return_value
+            response.geturl.return_value=cdn_url
+            response.headers={'Content-Length':str(len(archive))}
+            response.read.side_effect=[archive[:4],archive[4:],b'']
             meta=t.gb5_source()
-        self.assertEqual(fetch.call_count,2)
+        self.assertEqual(listing.call_count,1)
+        self.assertEqual(opener.return_value.open.call_args.args[0].full_url,cdn_url)
+        self.assertEqual(response.read.call_count,3)
+        self.assertTrue(all(0 < call.args[0] <= 65536 for call in response.read.call_args_list))
         self.assertEqual(meta['version'],'5.5.1')
         self.assertEqual(meta['url'],cdn_url)
         self.assertEqual(meta['sha256'],digest(archive))
         self.assertIsNone(meta['listing_sha256'])
+    def test_gb5_streaming_refuses_empty_oversized_truncated_or_redirected_archive(self):
+        cdn='https://cdn.geekbench.com/Geekbench-5.5.1-Linux.tar.gz'
+        for final,chunks,headers in ((cdn,[b''],{}),(cdn,[b'ab',b'cd',b''],{}),
+                                     (cdn,[b'a',b''],{'Content-Length':'2'}),
+                                     ('https://example.invalid/file',[b'ab',b''],{})):
+            with self.subTest(final=final,chunks=chunks),patch.object(t,'_GB5_ARCHIVE_LIMIT',3), \
+                 patch.object(t.urllib.request,'build_opener') as opener:
+                response=opener.return_value.open.return_value.__enter__.return_value
+                response.headers=headers
+                response.geturl.return_value=final
+                response.read.side_effect=chunks
+                with self.assertRaises(t.SourceError):t._gb5_archive_digest(cdn)
+    def test_gb5_each_task_checks_listing_and_digest_in_download_slot(self):
+        url='https://cdn.geekbench.com/Geekbench-5.6.0-Linux.tar.gz'
+        listing=('Geekbench 5 '+url).encode()
+        with patch.object(t,'_GB5_DOWNLOADS') as slots,patch.object(t,'fetch',return_value=(listing,'https://www.geekbench.com/download/legacy/')) as lookup, \
+             patch.object(t,'_gb5_archive_digest',side_effect=[('a'*64,url),('b'*64,url)]) as read:
+            for sha in ('a'*64,'b'*64):
+                source=t.gb5_source()
+                self.assertEqual(source['sha256'],sha)
+                self.assertIn(sha,t.shell_download(source,'archive'))
+        self.assertEqual((slots.__enter__.call_count,slots.__exit__.call_count,lookup.call_count,read.call_count),(2,2,2,2))
     def test_nexttrace_asset_is_task_local_and_unknown_arch_stops(self):
         r={'repository':'nxtrace/NTrace-core','version':'v-test','commit':SHA,'assets':[]}
         with patch.object(t,'latest_release',return_value=r),patch.object(t,'release_asset',return_value=(b'bin',{'path':'/task/cache/hash','sha256':'a'*64})) as asset:

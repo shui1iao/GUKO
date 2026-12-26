@@ -59,14 +59,32 @@ class PersistedIpv6Test(unittest.IsolatedAsyncioTestCase):
 
     async def test_both_add_paths_initialize(self):
         self.assertTrue(hasattr(bot,'detect_server_ipv6'),'Missing add-time detection')
-        message=SimpleNamespace(reply_text=AsyncMock())
-        update=SimpleNamespace(effective_chat=SimpleNamespace(id=1),effective_message=message)
-        with patch.object(bot,'build_server_item',return_value=SERVER.copy()),patch.object(bot,'upsert_server',return_value=(SERVER.copy(),'added')),patch.object(bot,'detect_server_ipv6',AsyncMock(return_value=(True,'已记录 IPv6 可用'))) as detect,patch.object(bot,'main_menu_markup',return_value=None):
-            await bot.finish_single_add(update,None,{'name':'Test','host':'192.0.2.10'})
-            detect.assert_awaited_once()
-        with patch.object(bot,'parse_bulk_lines',return_value=([SERVER.copy()],[])),patch.object(bot,'upsert_server',return_value=(SERVER.copy(),'added')),patch.object(bot,'detect_server_ipv6',AsyncMock(return_value=(True,'已记录 IPv6 可用'))) as detect,patch.object(bot,'main_menu_markup',return_value=None):
-            await bot.finish_bulk_add(update,None,{},'fixture')
-            detect.assert_awaited_once()
+        message = SimpleNamespace(reply_text=AsyncMock())
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=1), effective_message=message,
+                                 effective_user=SimpleNamespace(id=1), callback_query=None)
+        background = []
+        context = SimpleNamespace(application=SimpleNamespace(create_task=background.append))
+        with (patch.object(bot, 'ALLOWED_USERS', {'1'}), patch.object(bot, 'ADMIN_USERS', {'1'}),
+              patch.object(bot, 'build_server_item', return_value=SERVER.copy()),
+              patch.object(bot, 'parse_bulk_lines', return_value=([SERVER.copy()], [])),
+              patch.object(bot, 'upsert_server', return_value=(SERVER.copy(), 'added')) as single,
+              patch.object(bot, 'upsert_servers', return_value=[SERVER.copy()]) as batch,
+              patch.object(bot, 'test_server_login', AsyncMock()) as login,
+              patch.object(bot, 'detect_server_ipv6', AsyncMock(return_value=(True, '已记录 IPv6 可用'))) as detect,
+              patch.object(bot, 'main_menu_markup', return_value=None)):
+            defaults = bot._defaults_snapshot()
+            sess = bot.add_session(update, 'single_auth', name='Test', host=SERVER['host'],
+                                   auth_kind=None, defaults=defaults)
+            await bot.finish_single_add(update, context, sess)
+            sess = bot.add_session(update, 'bulk_lines', auth_mode='skip', same_port=None, defaults=defaults)
+            await bot.finish_bulk_add(update, context, sess, 'fixture')
+            self.assertEqual(len(background), 2)
+            detect.assert_not_awaited()
+            await asyncio.gather(*background)
+            single.assert_called_once()
+            batch.assert_called_once()
+            login.assert_not_awaited()
+            self.assertEqual(detect.await_count, 2)
 
     def test_observation_clears_disabled_address_and_updates_only_target(self):
         self.assertTrue(hasattr(bot,'update_ipv6_from_output'),'Missing test observation sync')
@@ -119,7 +137,8 @@ class PersistedIpv6Test(unittest.IsolatedAsyncioTestCase):
                 bot.update_server_by_id('test-node',{'ssh':ssh})
                 result=bot.update_ipv6_from_output(SERVER.copy(),'GUKO_IPV6=disabled')
                 self.assertIsNone(result)
-                self.assertEqual(self.saved()['ipv6'],ADDRESS)
+                self.assertNotIn('ipv6', self.saved())
+                self.assertNotIn('ipv6_status', self.saved())
 
     async def test_initial_probe_snapshots_inherited_ssh_port(self):
         async def remote(*args,**kw):

@@ -26,7 +26,30 @@ MIGRATE = '存在旧布局Kat单元；GUKO不发起安装，请先在机器上�
 MANAGE_REQUIRED = '该机 Kat 内核不支持内置管理，请先升级内核（kat manage update 或手动升级到 ≥0.9.0）'
 MANAGE_UNSUPPORTED = 'Kat 内核内置管理能力不兼容，已拒绝新装；需要 Kat-Server ≥0.9.0 的 kat manage（按实际能力校验，不按版本放行）'
 MAX_CAPABILITIES = 16384
+# Both SSH sessions may fetch two assets (shell_download: 180s each).
+# Reserve time for discovery/hash checks, forced termination and SSH teardown.
+CAPABILITY_SECONDS = 15
+INSTALL_SECONDS = 1500
+PROBE_TIMEOUT = 2 * 180 + CAPABILITY_SECONDS + 120
+INSTALL_TIMEOUT = PROBE_TIMEOUT + INSTALL_SECONDS + 120
+READBACK_TIMEOUT = 180
+CAPABILITY_INVALID = 'Kat管理能力响应格式异常或超限，无法确认是否支持；未安装'
+SETUP_ERRORS = {
+    23: 'Kat发现/内核身份不完整或状态变化，已停止；请重新只读检查',
+    65: 'Kat冻结资产下载或摘要校验失败，已停止',
+    66: 'Kat管理能力命令执行失败，无法确认是否支持；未安装',
+    67: 'Kat管理能力探测超时，未安装',
+    68: 'Kat管理能力摘要变化，已停止；请重新只读确认',
+    69: CAPABILITY_INVALID,
+    75: 'Kat共享实例写锁不可用或已有安装进行中；请稍后只读检查',
+    77: 'Kat权限、临时目录或可执行权限检查失败；已停止',
+    78: 'Kat新装缺前置条件：需要 Linux amd64/systemd 及已有下载和 flock 工具；未变更服务',
+}
 CONFIG = '/etc/kat/config.json'
+# Separately installed, not owned by kat manage. Never use it for installation.
+STANDALONE = 'kat-dw-ready.service'
+STANDALONE_EXE = '/usr/local/lib/kat-dw-ready/kat'
+STANDALONE_CONFIG = '/etc/kat-dw-ready/ss.json'
 INBOUND_NAME = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}'
 HEAD = 'GUKO_KAT_V1\n'
 TAIL = 'GUKO_KAT_END\n'
@@ -47,20 +70,20 @@ bad() { printf '%s\n' 'GUKO_STATUS:Kat发现不完整或配置变化，已拒绝
 for t in systemctl stat od readlink sha256sum sort awk tr dirname id uname; do
  command -v "$t" >/dev/null 2>&1 || bad
 done
-[ "$(id -u)" = 0 ] || bad
+[ "$(id -u)" = 0 ] || exit 77
 [ -d /proc/1 ] || bad
 secure() {
  p=$1
  case "$p" in /*) :;; *) bad;; esac
  case "$p" in *[!A-Za-z0-9_./+@:-]*|*/../*|*/./*|*//*) bad;; esac
- [ -f "$p" ] && [ -r "$p" ] && [ ! -L "$p" ] || bad
+ [ -f "$p" ] && [ ! -L "$p" ] || bad
  mode=$(stat -c %a -- "$p") || bad
- [ "$((0$mode & 0444))" -ne 0 ] || bad
+ [ -r "$p" ] && [ "$((0$mode & 0444))" -ne 0 ] || exit 77
  while [ "$p" != / ]; do
   [ ! -L "$p" ] || bad
-  [ "$(stat -c %u -- "$p")" = 0 ] || bad
+  [ "$(stat -c %u -- "$p")" = 0 ] || exit 77
   mode=$(stat -c %a -- "$p") || bad
-  [ "$((0$mode & 0022))" -eq 0 ] || bad
+  [ "$((0$mode & 0022))" -eq 0 ] || exit 77
   p=$(dirname -- "$p") || bad
  done
 }
@@ -96,25 +119,35 @@ props() {
 discover() {
  total=0
  [ ! -L /etc/kat ] || bad
+ # A partial installation of the unowned standalone service is not absence.
+ for trace in /usr/local/lib/kat-dw-ready /etc/kat-dw-ready /etc/systemd/system/kat-dw-ready.service; do
+  if [ -e "$trace" ] || [ -L "$trace" ]; then
+   [ -f /etc/kat-dw-ready/ss.json ] && [ -f /usr/local/lib/kat-dw-ready/kat ] || bad
+  fi
+ done
  list1=$(systemctl list-unit-files --type=service --no-legend --no-pager 'kat.service' 'kat-*.service' 2>/dev/null) || bad
  list2=$(systemctl list-units --all --type=service --no-legend --no-pager --plain 'kat.service' 'kat-*.service' 2>/dev/null) || bad
  units=$(printf '%s\n%s\nkat.service\nkat-ss.service\nkat-anytls.service\n' "$list1" "$list2" | awk 'NF {print $1}')
  # Include custom-named active services, anchored ONLY by an actual Kat exe.
- proc_count=0
+ proc_count=0; standalone_pid=0
  for proc in /proc/[0-9]*; do
   proc_count=$((proc_count+1)); [ "$proc_count" -le 8192 ] || bad
   [ -L "$proc/exe" ] || continue
   exe=$(readlink -- "$proc/exe" 2>/dev/null) || {
    [ ! -d "$proc" ] && continue
-   # Kernel threads have an exe symlink but no userspace executable. Confirm
-   # PF_KTHREAD from the kernel stat record; never skip unreadable user tasks.
-   flags=$(awk '{sub(/^.*\) /, ""); print $7; exit}' "$proc/stat" 2>/dev/null) || bad
-   case "$flags" in ''|*[!0-9]*) bad;; esac
+   # A reaped task, kernel thread or single-thread zombie has no executable.
+   # Parse after the last ')' (comm may contain spaces, ')' or newlines).
+   flags=$(awk 'END {if (!sub(/^.*\) /, "")) exit 1;
+     if ($1 == "Z" && $18 == 1 && $7 ~ /^[0-9]+$/) print "zombie"; else print $7}' "$proc/stat" 2>/dev/null) || {
+    [ ! -d "$proc" ] && continue
+    bad
+   }
+   case "$flags" in zombie) continue;; ''|*[!0-9]*) bad;; esac
    [ "$((flags & 2097152))" -ne 0 ] && continue
    bad
   }
   case "$exe" in
-   /usr/local/bin/kat) :;;
+   /usr/local/bin/kat|/usr/local/lib/kat-dw-ready/kat) :;;
    */kat|*'/kat (deleted)') bad;;
    *) continue;;
   esac
@@ -123,6 +156,10 @@ discover() {
   unit=$(awk -F/ '{for(i=1;i<=NF;i++) if($i ~ /\.service$/) print $i}' "$proc/cgroup" | sort -u) || bad
   case "$unit" in ''|*'
 '*) bad;; esac
+  if [ "$exe" = /usr/local/lib/kat-dw-ready/kat ]; then
+   [ "$unit" = kat-dw-ready.service ] && [ "$standalone_pid" = 0 ] || bad
+   standalone_pid=${proc##*/}
+  fi
   units=$(printf '%s\n%s\n' "$units" "$unit")
  done
  units=$(printf '%s\n' "$units" | sort -u)
@@ -141,10 +178,18 @@ discover() {
    case "$fragment" in /lib/systemd/system/*) :;; *) [ "$canonical" = "$fragment" ] || bad;; esac
    file_record unitfile "$unit" "$canonical"
   fi
+  binary=/usr/local/bin/kat
+  if [ "$unit" = kat-dw-ready.service ]; then
+   [ "$pid" -gt 0 ] && [ "$pid" = "$standalone_pid" ] || bad
+   binary=/usr/local/lib/kat-dw-ready/kat
+   secure "$binary"
+   [ "$(stat -c %s "$binary")" -le 268435456 ] || bad
+  fi
   if [ "$pid" -gt 0 ]; then
-   [ "$(readlink -- "/proc/$pid/exe")" = /usr/local/bin/kat ] || bad
-   disk=$(sha256sum /usr/local/bin/kat); disk=${disk%% *}
-   live=$(sha256sum "/proc/$pid/exe"); live=${live%% *}; [ "$live" = "$disk" ] || bad
+   [ "$(readlink -- "/proc/$pid/exe")" = "$binary" ] || bad
+   disk=$(sha256sum "$binary") || bad; disk=${disk%% *}
+   live=$(sha256sum "/proc/$pid/exe") || bad; live=${live%% *}; [ "$live" = "$disk" ] || bad
+   if [ "$unit" = kat-dw-ready.service ]; then emit standalone "$unit" "$disk"; fi
    # proc files have st_size=0: use bounded od, then bound bytes in bot parser.
    printf 'KAT_RECORD cmdline '; printf '%s' "$unit" | od -An -v -tx1 | tr -d ' \n'; printf '\n'
    od -An -v -tx1 -N 16385 -- "/proc/$pid/cmdline" || bad
@@ -174,7 +219,7 @@ discover() {
   file_record kernel kat /var/lib/kat-manager/kernel.json
  else emit kernel kat absent; fi
  count=0
- for f in /etc/kat/*.json; do
+ for f in /etc/kat/*.json /etc/kat-dw-ready/ss.json; do
   if [ -e "$f" ] || [ -L "$f" ]; then
    count=$((count+1)); [ "$count" -le 32 ] || bad
    secure "$f"; [ "$(stat -c %s -- "$f")" -le 1048576 ] || bad
@@ -264,11 +309,14 @@ def properties(data):
     return result
 
 
-def unit_config(raw, consolidated=False):
+def unit_config(raw, consolidated=False, standalone=False):
     allowed = {'Description', 'After', 'Wants', 'Type', 'User', 'Group', 'ExecStart',
                'Restart', 'RestartSec', 'LimitNOFILE', 'WantedBy'}
     if consolidated:
         allowed.add('ExecReload')
+    if standalone:
+        allowed.update({'ExecStartPre','ExecStopPost','Environment','BindReadOnlyPaths',
+                        'RestrictAddressFamilies','NoNewPrivileges','PrivateTmp','ProtectSystem','ProtectHome'})
     seen, marks, start, section = set(), {}, None, None
     for line in text(raw).splitlines():
         if not line or line.startswith('#'):
@@ -300,6 +348,10 @@ def unit_config(raw, consolidated=False):
                 start = shlex.split(value)
             except ValueError:
                 reject()
+    if standalone:
+        if marks or start != [STANDALONE_EXE, 'run', STANDALONE_CONFIG]:
+            reject()
+        return STANDALONE_CONFIG, {}, start
     if not start or len(start) != 3 or start[:2] != ['/usr/local/bin/kat', 'run']:
         reject()
     if consolidated and (start[2] != CONFIG or 'ExecReload' not in seen or 'SHA256' not in marks):
@@ -310,7 +362,7 @@ def unit_config(raw, consolidated=False):
 def discovery(raw):
     r = records(raw)
     allowed = {'unit','unitfile','cmdline','cgroup','legacy','legacy_trace','binary','kernel','configpath','configsig'}
-    if any(k not in allowed for k, _ in r):
+    if any(k not in allowed and (k, name) != ('standalone', STANDALONE) for k, name in r):
         reject()
     try:
         digest = text(r['binary', 'kat'])
@@ -339,15 +391,20 @@ def discovery(raw):
             state = p.get('ActiveState')
             if state not in ('active', 'inactive', 'failed') or state == 'active' and p.get('SubState') != 'running':
                 reject()
-            path, marks, argv = unit_config(r['unitfile', name], name == 'kat.service')
-            if name == 'kat.service' and p.get('FragmentPath') != '/etc/systemd/system/kat.service':
+            standalone = name == STANDALONE
+            path, marks, argv = unit_config(r['unitfile', name], name == 'kat.service', standalone)
+            if name in ('kat.service', STANDALONE) and p.get('FragmentPath') != '/etc/systemd/system/' + name:
                 reject()
-            if not p.get('FragmentPath') or core is None:
+            if standalone:
+                if state != 'active' or not re.fullmatch(rb'[0-9a-f]{64}', r['standalone', name]):
+                    reject()
+            elif not p.get('FragmentPath') or core is None:
                 reject()
             # systemd structured ExecStart includes dynamic timestamps; only a
             # single exact executable/argv and no ignored failures are allowed.
             start = p.get('ExecStart', '')
-            match = re.fullmatch(r'\{ path=/usr/local/bin/kat ; argv\[\]=/usr/local/bin/kat run ([/A-Za-z0-9_.+@:-]+) ; ignore_errors=no ;[^{}]*\}', start)
+            exe = re.escape(argv[0])
+            match = re.fullmatch(r'\{ path=' + exe + r' ; argv\[\]=' + exe + r' run ([/A-Za-z0-9_.+@:-]+) ; ignore_errors=no ;[^{}]*\}', start)
             if not match or match[1] != path:
                 reject()
             if 'SHA256' in marks and marks['SHA256'] != digest:
@@ -364,9 +421,17 @@ def discovery(raw):
                 reject()
             instances.append({'unit': name, 'path': path, 'state': state, 'markers': marks})
             paths.add(path)
+        standalone = any(i['unit'] == STANDALONE for i in instances)
+        if standalone or STANDALONE_CONFIG in paths or ('standalone', STANDALONE) in r:
+            if (not standalone or len(instances) != 1 or core is not None or paths != {STANDALONE_CONFIG}
+                    or ('configsig', STANDALONE_CONFIG) not in r):
+                reject()
         consolidated = any(i['unit'] == 'kat.service' for i in instances)
         if consolidated and len(instances) != 1:
             reject('新旧Kat布局混存，已拒绝安装/导出；请先在机器上运行 kat manage migrate（需要 Kat ≥0.9.0）')
+        # Check ownership before filtering by protocol, even in old layouts.
+        if paths != {i['path'] for i in instances} or len(paths) != len(instances):
+            reject('存在无唯一权威Kat服务对应的配置，已拒绝安装/导出')
         if consolidated and paths != {CONFIG}:
             reject()
         legacy = {}
@@ -382,7 +447,7 @@ def discovery(raw):
                             'conflict': active != 'inactive' or p.get('UnitFileState', '') not in ('', 'disabled', 'not-found', 'masked')}
         return {'digest': hashlib.sha256(raw.encode()).hexdigest(), 'records': r,
                 'instances': instances, 'paths': sorted(paths), 'core': core, 'legacy': legacy,
-                'layout': 'consolidated' if consolidated else 'legacy' if instances else 'absent'}
+                'layout': 'standalone' if standalone else 'consolidated' if consolidated else 'legacy' if instances else 'absent'}
     except KatError:
         raise
     except (KeyError, ValueError, TypeError, UnicodeError):
@@ -486,12 +551,16 @@ def is_installed(kind, plan, nodes):
 
 
 def require_installable(plan):
+    if plan['layout'] == 'standalone':
+        reject('独立 Kat 实例仅支持读取，不自动安装或修改。')
     if plan['layout'] == 'legacy':
         reject(MIGRATE)
     if plan['layout'] not in ('absent', 'consolidated'):
         reject()
     if plan['layout'] == 'absent' and plan['paths']:
         reject('存在无权威Kat服务对应的配置，已拒绝安装')
+    if any(plan.get('legacy', {}).get(k) != {'trace': False, 'conflict': False} for k in KINDS):
+        reject('存在旧后端痕迹或状态不明；仅允许读取可确认的Kat配置，不自动安装')
 
 
 def verify_install(kind, before, after, nodes):
@@ -499,6 +568,7 @@ def verify_install(kind, before, after, nodes):
     require_installable(before)
     if kind not in KINDS or after['layout'] != 'consolidated':
         reject('安装后未发现新布局的受管Kat入站，未宣称成功；请手动检查')
+    require_installable(after)
     current = after['configs'][CONFIG]
     previous = before['configs'][CONFIG] if before['layout'] == 'consolidated' else {'inbounds': []}
     old_names = {i['name'] for i in previous['inbounds']}
@@ -528,8 +598,11 @@ def parse_nodes(kind, plan, raw):
     configs = {name: loads(data) for (typ, name), data in r.items() if typ == 'config'}
     if set(configs) != set(plan['paths']) or len(r) != len(plan['records']) + len(configs):
         reject()
-    nodes, target_paths = [], set()
+    nodes = []
     for path, data in configs.items():
+        owners = [item for item in plan['instances'] if item['path'] == path]
+        if len(owners) != 1:
+            reject('存在无唯一权威Kat服务对应的协议配置，已拒绝安装/导出')
         if not isinstance(data, dict) or not isinstance(data.get('inbounds'), list) or not 1 <= len(data['inbounds']) <= 64:
             reject()
         # We do not interpret or execute routing/provider/API blocks. The
@@ -541,6 +614,11 @@ def parse_nodes(kind, plan, raw):
             expected = list if key in ('providers','outbounds','groups','rule_sets') else dict
             if not isinstance(data[key], expected):
                 reject()
+        if plan['layout'] == 'standalone':
+            if any(not isinstance(i, dict) or i.get('protocol') != 'shadowsocks' for i in data['inbounds']):
+                reject()
+            if not text(r['configsig', path]).endswith(':' + hashlib.sha256(r['config', path]).hexdigest()):
+                reject()
         if plan['layout'] == 'consolidated':
             validate_consolidated(data, plan['instances'][0]['markers'])
         for index, inbound in enumerate(data['inbounds']):
@@ -549,16 +627,12 @@ def parse_nodes(kind, plan, raw):
             ip, port = endpoint(inbound.get('listen'))
             if inbound['protocol'] != PROTOCOL[kind]:
                 continue
-            target_paths.add(path)
             if inbound.keys() - {'protocol','listen','users','tls','allow_insecure','ss','anytls','tcp_fast_open','sources','name','sniff'}:
                 reject()
             if any(key in inbound and not isinstance(inbound[key],dict) for key in ('sources','sniff')):
                 reject()
             if inbound.get('users', []) != [] or type(inbound.get('tcp_fast_open', False)) is not bool or type(inbound.get('allow_insecure', False)) is not bool:
                 reject()
-            owners = [item for item in plan['instances'] if item['path'] == path]
-            if not owners:
-                reject('存在无权威Kat服务对应的协议配置，已拒绝安装/导出')
             for owner in owners:
                 if owner['unit'] in ('kat-ss.service', 'kat-anytls.service') and owner['unit'] != 'kat-' + kind + '.service':
                     reject()
@@ -679,12 +753,12 @@ def render(kind, host, nodes):
 
 
 PREFLIGHT = r'''
-for t in bash curl sha256sum mktemp timeout; do
- command -v "$t" >/dev/null 2>&1 || bad
+for t in bash curl sha256sum mktemp timeout flock; do
+ command -v "$t" >/dev/null 2>&1 || exit 78
 done
-[ "$(uname -s)" = Linux ] || bad
-case "$(uname -m)" in x86_64|amd64) :;; *) bad;; esac
-[ -d /run/systemd/system ] || bad
+[ "$(uname -s)" = Linux ] || exit 78
+case "$(uname -m)" in x86_64|amd64) :;; *) exit 78;; esac
+[ -d /run/systemd/system ] || exit 78
 printf 'GUKO_KAT_PREFLIGHT_OK\n'
 '''
 
@@ -716,15 +790,17 @@ def validate_capabilities(raw, kind, host, default_port, *, existing=False):
         if not isinstance(raw, str) or len(raw.encode('utf-8')) > MAX_CAPABILITIES or len(raw.splitlines()) != 1:
             reject()
         data = loads(raw.encode('utf-8'))
-        if (not isinstance(data, dict) or type(data.get('manage_api')) is not int or data['manage_api'] != 1
-                or data.get('layout') != 'kat.service+config.json'):
+        if (not isinstance(data, dict) or type(data.get('manage_api')) is not int
+                or not isinstance(data.get('layout'), str)):
             reject()
         for key in ('kinds', 'actions', 'install_flags'):
             if not isinstance(data.get(key), list) or any(not isinstance(v, str) for v in data[key]):
                 reject()
-        if kind not in data['kinds'] or 'install' not in data['actions'] or not required.issubset(data['install_flags']):
-            reject()
     except (KatError, UnicodeError):
+        reject(CAPABILITY_INVALID)
+    if (data['manage_api'] != 1 or data['layout'] != 'kat.service+config.json'
+            or kind not in data['kinds'] or 'install' not in data['actions']
+            or not required.issubset(data['install_flags'])):
         reject(message)
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
@@ -733,7 +809,7 @@ def install_guard(plan):
     """Both discovery identity and the parsed configuration bytes must match."""
     if not re.fullmatch(r'[0-9a-f]{64}', plan['digest']) or set(plan['paths']) != set(plan.get('config_hashes', {})):
         reject()
-    command = '\nfirst=$(discover) || bad\nsum=$(printf "%s\\n" "GUKO_KAT_V1" "$first" "GUKO_KAT_END" | sha256sum); sum=${sum%% *}\n'
+    command = '\nfirst=$(discover) || exit $?\nsum=$(printf "%s\\n" "GUKO_KAT_V1" "$first" "GUKO_KAT_END" | sha256sum); sum=${sum%% *}\n'
     command += '[ "$sum" = ' + shlex.quote(plan['digest']) + ' ] || bad\n'
     for path, digest in plan.get('config_hashes', {}).items():
         q = shlex.quote(safe_path(path))
@@ -756,20 +832,23 @@ def manage_setup(plan, source):
           or core['version'] != plan['core']['version']):
         reject()
     command = SHELL + '\n' + PREFLIGHT.replace("printf 'GUKO_KAT_PREFLIGHT_OK\\n'", '') + install_guard(plan)
-    command += 'umask 077; work=$(mktemp -d /tmp/guko-kat-install.XXXXXXXX) || bad\ntrap \'rm -rf -- "$work"\' EXIT\ntrap \'exit 130\' HUP INT TERM\n'
+    command += 'umask 077; work=$(mktemp -d /tmp/guko-kat-install.XXXXXXXX) || exit 77\ntrap \'rm -rf -- "$work"\' EXIT\ntrap \'exit 130\' HUP INT TERM\n'
     if core['mode'] == 'new':
         command += '[ ! -e /usr/local/bin/kat ] && [ ! -L /usr/local/bin/kat ] || bad\n'
-        command += shell_download(core['checksum'], '"$work/kat-checksum"') + '\n'
-        command += shell_download(core['binary'], '"$work/kat"') + '\n'
+        command += shell_download(core['checksum'], '"$work/kat-checksum"', retry=False) + '\n'
+        command += shell_download(core['binary'], '"$work/kat"', retry=False) + '\n'
         checksum_line = core['sha256'] + '  kat-' + core['version'].removeprefix('v') + '-linux-amd64'
         command += 'checksum=$(cat "$work/kat-checksum") || bad\n[ "$checksum" = ' + shlex.quote(checksum_line) + ' ] || bad\n'
-        command += 'chmod 700 "$work/kat" || bad\nbinary="$work/kat"\n'
+        command += 'chmod 700 "$work/kat" || exit 77\nbinary="$work/kat"\n'
     else:
         command += 'binary=/usr/local/bin/kat\nsecure "$binary"\n'
     command += 'sum=$(sha256sum "$binary"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(core['sha256']) + ' ] || bad\n'
     # Bound disk output too, not just SSH stdout. Never transmit stderr/logs.
-    command += '(ulimit -f 16; timeout 15 "$binary" manage capabilities >"$work/capabilities.json" 2>/dev/null) 2>/dev/null || exit 65\n'
-    command += '[ "$(stat -c %s "$work/capabilities.json")" -le ' + str(MAX_CAPABILITIES) + ' ] || exit 65\n'
+    command += '[ -x "$binary" ] || exit 77\n'
+    command += ('(ulimit -f 16 || exit 77; timeout -k 5 ' + str(CAPABILITY_SECONDS)
+                + ' "$binary" manage capabilities >"$work/capabilities.json" 2>/dev/null) 2>/dev/null\n'
+                'case "$?" in 0) :;; 77|126) exit 77;; 124|137) exit 67;; 153) exit 69;; *) exit 66;; esac\n')
+    command += '[ "$(stat -c %s "$work/capabilities.json")" -le ' + str(MAX_CAPABILITIES) + ' ] || exit 69\n'
     return command
 
 
@@ -789,14 +868,19 @@ def install_command(kind, host, default_port, plan, source, capabilities_sha256)
     if not isinstance(capabilities_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', capabilities_sha256):
         reject()
     command = manage_setup(plan, source)
-    command += 'sum=$(sha256sum "$work/capabilities.json"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(capabilities_sha256) + ' ] || exit 65\n'
+    command += 'sum=$(sha256sum "$work/capabilities.json"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(capabilities_sha256) + ' ] || exit 68\n'
+    # Also serialize aliases, other workers and a prior disconnected SSH session.
+    # Keep the inode: unlinking it while held would permit a second writer.
+    command += ('lock=/run/guko-kat-install.lock\n'
+                '[ ! -L "$lock" ] && { [ ! -e "$lock" ] || [ -f "$lock" ]; } || exit 77\n'
+                'exec 9>>"$lock"\nflock -n 9 || exit 75\n')
     command += install_guard(plan)
     if source['server']['mode'] == 'new':
         command += '[ ! -e /usr/local/bin/kat ] && [ ! -L /usr/local/bin/kat ] || bad\n'
     command += 'sum=$(sha256sum "$binary"); sum=${sum%% *}; [ "$sum" = ' + shlex.quote(source['server']['sha256']) + ' ] || bad\n'
     args += ['--sha256', source['server']['sha256'], '--yes']
     # Credentials from the installer never cross SSH/history/error boundaries.
-    command += 'timeout 1500 "$binary" ' + shlex.join(args) + ' >"$work/install.log" 2>&1\nrc=$?\nprintf "GUKO_KAT_INSTALL_RC:%s\\n" "$rc"\nexit "$rc"\n'
+    command += 'timeout -k 10 ' + str(INSTALL_SECONDS) + ' "$binary" ' + shlex.join(args) + ' >/dev/null 2>&1\nrc=$?\nprintf "GUKO_KAT_INSTALL_RC:%s\\n" "$rc"\nexit "$rc"\n'
     return command
 
 

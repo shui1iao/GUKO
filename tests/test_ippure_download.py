@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -42,6 +44,21 @@ class IPPureDownloadTest(unittest.TestCase):
             "https://ipinfo.io/widget/demo/203.0.113.7",
         ):
             self.assertFalse(blocked(url), url)
+
+    def test_marker_is_printed_only_after_the_verified_export(self):
+        text = SCRIPT.read_text()
+        self.assertEqual(text.count("IPPURE_VERIFIED="), 1)
+        self.assertLess(text.index("await exportCard(page, ip, outdir)"), text.index("IPPURE_VERIFIED="))
+        self.assertLess(text.index("await download.saveAs(out)"), text.index("await exportCard(page, ip, outdir)"))
+        self.assertNotIn("suggestedFilename", text)
+
+    @unittest.skipUnless(shutil.which("node") and Path("/usr/bin/chromium").exists(), "needs the GUKO image")
+    def test_synthetic_card_export_in_offline_chromium(self):
+        done = subprocess.run(
+            ["node", "--test", str(ROOT / "telegram-bot" / "tests" / "test_ippure_export.js")],
+            capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
 if __name__ == "__main__":

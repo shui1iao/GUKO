@@ -9,7 +9,7 @@ const rendererPath = path.join(__dirname, '..', 'render_ansi.js');
 const available = fs.existsSync(rendererPath);
 test('offline ANSI renderer exists', () => assert.ok(available, 'missing production render_ansi.js'));
 if (available) {
-  const {renderAnsi, readInput, parseArgs, assertTelegramPhoto, buildDocument} = require(rendererPath);
+  const {renderAnsi, readInput, parseArgs, assertRenderLimits, buildDocument} = require(rendererPath);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ansi-tests-'));
   const input = (name, data) => {const p=path.join(dir,name+'.log');fs.writeFileSync(p,data);return p;};
   test.after(() => fs.rmSync(dir,{recursive:true,force:true}));
@@ -24,9 +24,20 @@ if (available) {
     assert.throws(()=>readInput(input('utf8',Buffer.from([0xff]))),/UTF-8/);
     assert.throws(()=>readInput(dir),/regular file/);
   });
-  test('Telegram dimensions, aspect ratio and bytes have hard limits', () => {
-    assert.doesNotThrow(()=>assertTelegramPhoto(2206,3956,900000));
-    for (const v of [[5000,5001,1],[21,1,1],[1,21,1],[100,100,10000001],[0,100,1]]) assert.throws(()=>assertTelegramPhoto(...v),/Telegram/);
+  test('resource limits are independent of Telegram photo limits', () => {
+    // Over Telegram's 10000 dimension sum, 20:1 ratio or 10 MB, but safe to render.
+    for (const v of [[2206,3956,900000],[5000,5001,1],[21,1,1],[1,21,1],[100,100,10000001],[16384,4000,1]])
+      assert.doesNotThrow(()=>assertRenderLimits(...v));
+    for (const v of [[16385,1,1],[1,16385,1],[9000,9000,1],[100,100,40*1024*1024+1],[0,100,1],[1.5,100,1]])
+      assert.throws(()=>assertRenderLimits(...v),/safe resource limits/);
+  });
+  test('a report beyond Telegram photo dimensions still renders completely', async () => {
+    const rows=Array.from({length:320},(_,i)=>'row '+i);
+    const output=path.join(dir,'tall-ok.png');
+    const metrics=await renderAnsi({input:input('tall-ok',rows.join('\n')),output,kind:'net'});
+    assert.ok(metrics.width+metrics.height>10000,'fixture must exceed the photo limit');
+    assert.deepEqual(metrics.text.split('\n'),rows);
+    assert.equal(fs.readFileSync(output).readUInt32BE(20),metrics.height);
   });
   test('document contains restrictive offline CSP and local font only', () => {
     const html=buildDocument('AA==','testnonce');
